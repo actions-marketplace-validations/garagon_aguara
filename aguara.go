@@ -7,30 +7,34 @@ package aguara
 import (
 	"context"
 	"fmt"
-	"sort"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/garagon/aguara/discover"
-	"github.com/garagon/aguara/internal/engine/nlp"
+	"github.com/garagon/aguara/internal/engine"
 	"github.com/garagon/aguara/internal/engine/pattern"
-	"github.com/garagon/aguara/internal/engine/toxicflow"
+	"github.com/garagon/aguara/internal/engine/rugpull"
+	"github.com/garagon/aguara/internal/rulecatalog"
+	"github.com/garagon/aguara/internal/rulemeta"
 	"github.com/garagon/aguara/internal/rules"
 	"github.com/garagon/aguara/internal/rules/builtin"
 	"github.com/garagon/aguara/internal/scanner"
+	"github.com/garagon/aguara/internal/state"
 	"github.com/garagon/aguara/internal/types"
 )
 
 // Re-export core types from internal/types so consumers don't need to
 // import internal packages.
 type (
-	Severity    = types.Severity
-	Finding     = types.Finding
-	ScanResult  = types.ScanResult
-	ContextLine = types.ContextLine
-	Verdict     = types.Verdict
-	ScanProfile = types.ScanProfile
+	Severity        = types.Severity
+	Finding         = types.Finding
+	ScanResult      = types.ScanResult
+	ContextLine     = types.ContextLine
+	Verdict         = types.Verdict
+	ScanProfile     = types.ScanProfile
+	DeduplicateMode = types.DeduplicateMode
 )
 
 const (
@@ -47,6 +51,12 @@ const (
 	ProfileStrict       = types.ProfileStrict
 	ProfileContentAware = types.ProfileContentAware
 	ProfileMinimal      = types.ProfileMinimal
+
+	DeduplicateFull         = types.DeduplicateFull
+	DeduplicateSameRuleOnly = types.DeduplicateSameRuleOnly
+
+	DecisionImpactContext = types.DecisionImpactContext
+	DecisionImpactReview  = types.DecisionImpactReview
 )
 
 // Re-export discover types so consumers don't need a separate import.
@@ -71,19 +81,34 @@ type RuleOverride struct {
 }
 
 // RuleInfo provides summary metadata about a detection rule.
+//
+// Analyzer is empty for pattern-matcher rules driven by YAML and
+// set to the analyzer name for analyzer-emitted rules (ci-trust,
+// pkgmeta, jsrisk, nlp, toxicflow). The omitempty tag keeps JSON
+// output compact for the common case.
 type RuleInfo struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Severity string `json:"severity"`
-	Category string `json:"category"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Severity       string `json:"severity"`
+	Category       string `json:"category"`
+	Analyzer       string `json:"analyzer,omitempty"`
+	DecisionImpact string `json:"decision_impact"`
 }
 
 // RuleDetail provides full information about a rule, including patterns and examples.
+//
+// Analyzer is empty for pattern-matcher rules driven by YAML and
+// set to the analyzer name for analyzer-emitted rules. Patterns,
+// TruePositives, and FalsePositives are typically empty for
+// analyzer-emitted rules because the analyzer logic itself is the
+// pattern.
 type RuleDetail struct {
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
 	Severity       string   `json:"severity"`
 	Category       string   `json:"category"`
+	Analyzer       string   `json:"analyzer,omitempty"`
+	DecisionImpact string   `json:"decision_impact"`
 	Description    string   `json:"description"`
 	Remediation    string   `json:"remediation,omitempty"`
 	Patterns       []string `json:"patterns"`
@@ -91,9 +116,16 @@ type RuleDetail struct {
 	FalsePositives []string `json:"false_positives"`
 }
 
-// Scan scans a file or directory on disk for security issues.
+// Scan scans a file or directory on disk for security issues. Target-owned
+// .aguaraignore and inline suppression directives are ignored by default
+// because public API callers commonly scan repositories they do not trust.
+// Pass WithTrustedTargetPolicy only when the caller owns those controls.
 func Scan(ctx context.Context, path string, opts ...Option) (*ScanResult, error) {
 	cfg := applyOpts(opts)
+	if cfg.targetPolicy == nil {
+		enabled := false
+		cfg.targetPolicy = &enabled
+	}
 	s, compiled, err := buildScanner(cfg)
 	if err != nil {
 		return nil, err
@@ -103,10 +135,16 @@ func Scan(ctx context.Context, path string, opts ...Option) (*ScanResult, error)
 		return nil, err
 	}
 	result.RulesLoaded = len(compiled)
+	if cfg.redact {
+		redactSensitiveFindings(result.Findings)
+	}
 	return result, nil
 }
 
-// ScanContent scans inline content without writing to disk.
+// ScanContent scans inline content without writing to disk. Inline suppression
+// directives are ignored by default because content passed through this API is
+// commonly the object of a trust decision. Pass WithTrustedTargetPolicy only
+// for content whose suppression directives are controlled by the caller.
 // filename is a hint for rule target matching (e.g. "skill.md", "config.json").
 // Content is NFKC-normalized before scanning to prevent Unicode evasion attacks.
 func ScanContent(ctx context.Context, content string, filename string, opts ...Option) (*ScanResult, error) {
@@ -129,6 +167,10 @@ func scanContentInternal(ctx context.Context, content string, filename string, t
 	content = norm.NFKC.String(content)
 
 	cfg := applyOpts(opts)
+	if cfg.targetPolicy == nil {
+		enabled := false
+		cfg.targetPolicy = &enabled
+	}
 	// Explicit toolName parameter takes precedence over WithToolName option
 	if toolName != "" {
 		cfg.toolName = toolName
@@ -146,102 +188,308 @@ func scanContentInternal(ctx context.Context, content string, filename string, t
 		return nil, err
 	}
 	result.RulesLoaded = len(compiled)
+	if cfg.redact {
+		redactSensitiveFindings(result.Findings)
+	}
 	return result, nil
 }
 
-// ListRules returns all available detection rules.
-// Use WithCategory to filter by category.
-func ListRules(opts ...Option) []RuleInfo {
-	cfg := applyOpts(opts)
-	cr, _ := loadAndCompile(cfg)
-	if cr == nil {
+// catalogOverridesFromCfg projects the public RuleOverride map
+// onto the catalog's narrower Override shape. Tool-scoping fields
+// (ApplyToTools / ExemptTools) are not relevant to list-rules /
+// explain output, so the projection drops them; the scanner still
+// sees them via the existing rule-overrides pipeline.
+func catalogOverridesFromCfg(in map[string]RuleOverride) map[string]rulecatalog.Override {
+	if len(in) == 0 {
 		return nil
 	}
-	compiled := cr.compiled
-
-	sort.Slice(compiled, func(i, j int) bool {
-		return compiled[i].ID < compiled[j].ID
-	})
-
-	if cfg.category != "" {
-		var filtered []*rules.CompiledRule
-		for _, r := range compiled {
-			if strings.EqualFold(r.Category, cfg.category) {
-				filtered = append(filtered, r)
-			}
+	out := make(map[string]rulecatalog.Override, len(in))
+	for id, o := range in {
+		out[id] = rulecatalog.Override{
+			Severity: o.Severity,
+			Disabled: o.Disabled,
 		}
-		compiled = filtered
 	}
+	return out
+}
 
-	infos := make([]RuleInfo, len(compiled))
-	for i, r := range compiled {
-		infos[i] = RuleInfo{
-			ID:       r.ID,
-			Name:     r.Name,
-			Severity: r.Severity.String(),
-			Category: r.Category,
-		}
+// ListRules returns all available detection rules. Includes BOTH
+// YAML-driven pattern rules AND analyzer-emitted rules (ci-trust,
+// pkgmeta, jsrisk, nlp, toxicflow, rugpull), so a finding's
+// RuleID always resolves through this function. WithCategory
+// filters; WithDisabledRules and WithRuleOverrides drop / mutate
+// rules so a policy UI built on top of ListRules sees the same
+// set the scanner will consult.
+func ListRules(opts ...Option) []RuleInfo {
+	cfg := applyOpts(opts)
+	cat, err := rulecatalog.Build(rulecatalog.Options{
+		CustomRulesDir: cfg.customRulesDir,
+		Category:       cfg.category,
+		DisableRuleIDs: cfg.disabledRules,
+		Overrides:      catalogOverridesFromCfg(cfg.ruleOverrides),
+	})
+	if err != nil {
+		return nil
+	}
+	infos := make([]RuleInfo, len(cat))
+	for i, r := range cat {
+		infos[i] = ruleInfoFromMetadata(r)
 	}
 	return infos
 }
 
 // ExplainRule returns detailed information about a specific rule.
+// Resolves both YAML rules and analyzer-emitted rules (a finding
+// with RuleID "JS_DNS_TXT_EXFIL_001" or "GHA_PWN_REQUEST_001"
+// can be explained the same way as a pattern rule).
 func ExplainRule(id string, opts ...Option) (*RuleDetail, error) {
 	id = strings.ToUpper(strings.TrimSpace(id))
 	cfg := applyOpts(opts)
-	cr, _ := loadAndCompile(cfg)
-	if cr == nil {
-		return nil, fmt.Errorf("rule %q not found (rules failed to load)", id)
-	}
-	compiled := cr.compiled
-
-	var found *rules.CompiledRule
-	for _, r := range compiled {
-		if r.ID == id {
-			found = r
-			break
-		}
-	}
-	if found == nil {
+	r, err := rulecatalog.FindByID(rulecatalog.Options{
+		CustomRulesDir: cfg.customRulesDir,
+	}, id)
+	if err != nil {
 		return nil, fmt.Errorf("rule %q not found", id)
 	}
 
-	patterns := make([]string, len(found.Patterns))
-	for i, p := range found.Patterns {
-		switch p.Type {
-		case rules.PatternRegex:
-			patterns[i] = fmt.Sprintf("[regex] %s", p.Regex.String())
-		case rules.PatternContains:
-			patterns[i] = fmt.Sprintf("[contains] %s", p.Value)
+	return ruleDetailFromMetadata(*r), nil
+}
+
+// Scanner holds a pre-compiled scanner that can be reused across scans.
+// Build once with NewScanner at startup, then call ScanContent/Scan for
+// each request. The compiled rules, regex patterns, and Aho-Corasick
+// automatons are built once and shared, eliminating per-request overhead.
+// Thread-safe: multiple goroutines can call methods concurrently.
+type Scanner struct {
+	compiled   []*rules.CompiledRule
+	catalog    []rulemeta.Rule
+	toolScoped map[string]scanner.ToolScopedRule
+	matcher    *pattern.Matcher
+	cfg        *scanConfig
+}
+
+// NewScanner creates a pre-compiled scanner with the given options. Reusable
+// scanners treat target-owned ignore policy as untrusted by default. Call once
+// at startup and reuse for all subsequent scans.
+func NewScanner(opts ...Option) (*Scanner, error) {
+	cfg := applyOpts(opts)
+	if cfg.targetPolicy == nil {
+		enabled := false
+		cfg.targetPolicy = &enabled
+	}
+	cr, err := loadAndCompile(cfg)
+	if err != nil {
+		return nil, err
+	}
+	catalog := rulecatalog.FromCompiled(cr.compiled, rulecatalog.Options{
+		DisableRuleIDs: cfg.disabledRules,
+	})
+	return &Scanner{
+		compiled:   cr.compiled,
+		catalog:    catalog,
+		toolScoped: cr.toolScopedRules,
+		matcher:    pattern.NewMatcher(cr.compiled),
+		cfg:        cfg,
+	}, nil
+}
+
+// ScanContent scans inline content using the pre-compiled scanner.
+// Content is NFKC-normalized before scanning to prevent Unicode evasion.
+func (sc *Scanner) ScanContent(ctx context.Context, content string, filename string) (*ScanResult, error) {
+	return sc.scanContent(ctx, content, filename, "")
+}
+
+// ScanContentAs scans inline content with tool context for false-positive reduction.
+func (sc *Scanner) ScanContentAs(ctx context.Context, content string, filename string, toolName string) (*ScanResult, error) {
+	return sc.scanContent(ctx, content, filename, toolName)
+}
+
+func (sc *Scanner) scanContent(ctx context.Context, content string, filename string, toolName string) (*ScanResult, error) {
+	if filename == "" {
+		filename = "skill.md"
+	}
+	content = norm.NFKC.String(content)
+
+	s, err := sc.buildInternalScanner(toolName)
+	if err != nil {
+		return nil, err
+	}
+	targets := []*scanner.Target{{
+		RelPath: filename,
+		Content: []byte(content),
+	}}
+	result, err := s.ScanTargets(ctx, targets)
+	if err != nil {
+		return nil, err
+	}
+	result.RulesLoaded = len(sc.compiled)
+	if sc.cfg.redact {
+		redactSensitiveFindings(result.Findings)
+	}
+	return result, nil
+}
+
+// Scan scans a file or directory on disk using the pre-compiled scanner.
+func (sc *Scanner) Scan(ctx context.Context, path string) (*ScanResult, error) {
+	s, err := sc.buildInternalScanner("")
+	if err != nil {
+		return nil, err
+	}
+	result, err := s.Scan(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	result.RulesLoaded = len(sc.compiled)
+	if sc.cfg.redact {
+		redactSensitiveFindings(result.Findings)
+	}
+	return result, nil
+}
+
+// ListRules returns every pattern and analyzer rule active in this scanner,
+// sorted by ID.
+func (sc *Scanner) ListRules() []RuleInfo {
+	infos := make([]RuleInfo, len(sc.catalog))
+	for i, r := range sc.catalog {
+		infos[i] = ruleInfoFromMetadata(r)
+	}
+	return infos
+}
+
+// ExplainRule returns detailed information about a pattern or analyzer rule
+// active in this scanner.
+func (sc *Scanner) ExplainRule(id string) (*RuleDetail, error) {
+	id = strings.ToUpper(strings.TrimSpace(id))
+	for _, r := range sc.catalog {
+		if strings.EqualFold(r.ID, id) {
+			return ruleDetailFromMetadata(r), nil
 		}
 	}
+	return nil, fmt.Errorf("rule %q not found", id)
+}
 
+func ruleInfoFromMetadata(r rulemeta.Rule) RuleInfo {
+	return RuleInfo{
+		ID:             r.ID,
+		Name:           r.Name,
+		Severity:       r.Severity,
+		Category:       r.Category,
+		Analyzer:       r.Analyzer,
+		DecisionImpact: r.DecisionImpact,
+	}
+}
+
+func ruleDetailFromMetadata(r rulemeta.Rule) *RuleDetail {
 	return &RuleDetail{
-		ID:             found.ID,
-		Name:           found.Name,
-		Severity:       found.Severity.String(),
-		Category:       found.Category,
-		Description:    found.Description,
-		Remediation:    found.Remediation,
-		Patterns:       patterns,
-		TruePositives:  found.Examples.TruePositive,
-		FalsePositives: found.Examples.FalsePositive,
-	}, nil
+		ID:             r.ID,
+		Name:           r.Name,
+		Severity:       r.Severity,
+		Category:       r.Category,
+		Analyzer:       r.Analyzer,
+		DecisionImpact: r.DecisionImpact,
+		Description:    r.Description,
+		Remediation:    r.Remediation,
+		Patterns:       append([]string(nil), r.Patterns...),
+		TruePositives:  append([]string(nil), r.TruePositives...),
+		FalsePositives: append([]string(nil), r.FalsePositives...),
+	}
+}
+
+// RulesLoaded returns the number of compiled rules in this scanner.
+func (sc *Scanner) RulesLoaded() int {
+	return len(sc.compiled)
+}
+
+// buildInternalScanner creates a lightweight scanner.Scanner reusing the
+// cached pattern matcher. NLP/ToxicFlow analyzers and the cross-file
+// accumulator are created fresh (they're stateless and cheap).
+func (sc *Scanner) buildInternalScanner(toolName string) (*scanner.Scanner, error) {
+	s := scanner.New(sc.cfg.workers)
+	s.SetMinSeverity(sc.cfg.minSeverity)
+	if sc.cfg.targetPolicy != nil {
+		s.SetProjectPolicyEnabled(*sc.cfg.targetPolicy)
+	}
+	if len(sc.cfg.ignorePatterns) > 0 {
+		s.SetIgnorePatterns(sc.cfg.ignorePatterns)
+	}
+	if sc.cfg.maxFileSize > 0 {
+		s.SetMaxFileSize(sc.cfg.maxFileSize)
+	}
+	tn := sc.cfg.toolName
+	if toolName != "" {
+		tn = toolName
+	}
+	if tn != "" {
+		s.SetToolName(tn)
+	}
+	if sc.cfg.scanProfile != ProfileStrict {
+		s.SetScanProfile(sc.cfg.scanProfile)
+	}
+	if len(sc.toolScoped) > 0 {
+		s.SetToolScopedRules(sc.toolScoped)
+	}
+	if len(sc.cfg.disabledRules) > 0 {
+		s.SetDisabledRules(sc.cfg.disabledRules)
+	}
+	if sc.cfg.deduplicateMode != 0 {
+		s.SetDeduplicateMode(sc.cfg.deduplicateMode)
+	}
+
+	// Reuse pre-compiled pattern matcher (the expensive part: regex + AC automaton)
+	s.RegisterAnalyzer(sc.matcher)
+	// The default analyzer set (ci-trust, pkgmeta, jsrisk, pyrisk,
+	// rsbuild, pnpm-policy, NLP, toxicflow + the cross-file accumulator)
+	// is owned by internal/engine so the CLI and both library paths
+	// always register the same pipeline.
+	engine.RegisterDefaults(s)
+
+	// Rug-pull: fresh state store per scan for thread safety
+	if sc.cfg.stateDir != "" {
+		statePath := filepath.Join(sc.cfg.stateDir, "state.json")
+		store := state.New(statePath)
+		if err := store.Load(); err != nil {
+			return nil, fmt.Errorf("loading state from %s: %w", statePath, err)
+		}
+		s.RegisterAnalyzer(rugpull.New(store))
+		s.SetStateStore(store)
+	}
+
+	return s, nil
 }
 
 // --- internal helpers ---
 
 func applyOpts(opts []Option) *scanConfig {
-	cfg := &scanConfig{}
+	// Redaction is opt-out: by default, credential-leak findings have their
+	// matched text scrubbed before they leave the library. Callers that need
+	// the raw match must explicitly pass WithRedaction(false).
+	cfg := &scanConfig{redact: true}
 	for _, o := range opts {
 		o(cfg)
 	}
 	return cfg
 }
 
+// redactSensitiveFindings scrubs matched text and the matching context line
+// for findings the rule or analyzer marked Sensitive (cred+exfil combos,
+// toxic-flow cred reads, the NLP credential-transmission combo), plus the
+// legacy credential-leak category for backward compatibility with custom
+// rules predating the Sensitive flag.
+//
+// Detecting a secret and then writing it verbatim to terminal, JSON, SARIF,
+// or -o output defeats the purpose of detection: the finding artifact becomes
+// a second copy of the secret, often with weaker access controls than the
+// original file (CI logs, GitHub Code Scanning, Slack notifications, etc.).
+//
+// Delegates to types.RedactSensitiveFindings so the CLI and library share a
+// single implementation.
+func redactSensitiveFindings(findings []Finding) {
+	types.RedactSensitiveFindings(findings)
+}
+
 type compileResult struct {
-	compiled         []*rules.CompiledRule
-	toolScopedRules  map[string]scanner.ToolScopedRule
+	compiled        []*rules.CompiledRule
+	toolScopedRules map[string]scanner.ToolScopedRule
 }
 
 // loadAndCompile loads built-in (and optionally custom) rules, compiles them,
@@ -292,7 +540,7 @@ func loadAndCompile(cfg *scanConfig) (*compileResult, error) {
 	if len(cfg.disabledRules) > 0 {
 		disabled := make(map[string]bool, len(cfg.disabledRules))
 		for _, id := range cfg.disabledRules {
-			disabled[strings.TrimSpace(id)] = true
+			disabled[strings.ToUpper(strings.TrimSpace(id))] = true
 		}
 		compiled = rules.FilterByIDs(compiled, disabled)
 	}
@@ -309,6 +557,9 @@ func buildScanner(cfg *scanConfig) (*scanner.Scanner, []*rules.CompiledRule, err
 
 	s := scanner.New(cfg.workers)
 	s.SetMinSeverity(cfg.minSeverity)
+	if cfg.targetPolicy != nil {
+		s.SetProjectPolicyEnabled(*cfg.targetPolicy)
+	}
 	if len(cfg.ignorePatterns) > 0 {
 		s.SetIgnorePatterns(cfg.ignorePatterns)
 	}
@@ -324,10 +575,26 @@ func buildScanner(cfg *scanConfig) (*scanner.Scanner, []*rules.CompiledRule, err
 	if len(cr.toolScopedRules) > 0 {
 		s.SetToolScopedRules(cr.toolScopedRules)
 	}
+	if len(cfg.disabledRules) > 0 {
+		s.SetDisabledRules(cfg.disabledRules)
+	}
+	if cfg.deduplicateMode != 0 {
+		s.SetDeduplicateMode(cfg.deduplicateMode)
+	}
 
 	s.RegisterAnalyzer(pattern.NewMatcher(cr.compiled))
-	s.RegisterAnalyzer(nlp.NewInjectionAnalyzer())
-	s.RegisterAnalyzer(toxicflow.New())
+	engine.RegisterDefaults(s)
+
+	// Enable rug-pull detection when stateDir is provided
+	if cfg.stateDir != "" {
+		statePath := filepath.Join(cfg.stateDir, "state.json")
+		store := state.New(statePath)
+		if err := store.Load(); err != nil {
+			return nil, nil, fmt.Errorf("loading state from %s: %w", statePath, err)
+		}
+		s.RegisterAnalyzer(rugpull.New(store))
+		s.SetStateStore(store)
+	}
 
 	return s, cr.compiled, nil
 }

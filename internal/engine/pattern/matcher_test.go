@@ -13,6 +13,81 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestRuleSelfTestsRunThroughMatcher is a regression test for the pattern
+// prefilter's keyword extraction. The rules-package self-test
+// (internal/rules.TestRuleSelfTest) only invokes the matcher's predicate
+// (matchesRule) directly, which bypasses the keyword prefilter. That gap
+// previously let MCPCFG_003 pass its own true_positive test even though
+// `aguara scan` silently filtered every match out at the prefilter stage
+// because every literal in pattern 2's alternation branches that the rule
+// relied on was either below minKeywordLen or hidden inside the
+// `API[_-]?KEY` branch with no extractable literal.
+//
+// This test loads every built-in rule, builds a real Matcher (prefilter
+// included), and runs each rule's true_positive examples through
+// Analyze(). Failing here means a future rule introduced a regex whose
+// literal evidence is below minKeywordLen along some alternation path AND
+// the prefilter is incorrectly skipping it.
+func TestRuleSelfTestsRunThroughMatcher(t *testing.T) {
+	rawRules, err := rules.LoadFromFS(builtin.FS())
+	require.NoError(t, err)
+
+	compiled, errs := rules.CompileAll(rawRules)
+	require.Empty(t, errs)
+
+	matcher := pattern.NewMatcher(compiled)
+	idx := make(map[string]*rules.CompiledRule, len(compiled))
+	for _, r := range compiled {
+		idx[r.ID] = r
+	}
+
+	for _, raw := range rawRules {
+		raw := raw
+		rule, ok := idx[raw.ID]
+		if !ok {
+			continue
+		}
+		t.Run(raw.ID, func(t *testing.T) {
+			for _, tp := range raw.Examples.TruePositive {
+				relPath := selfTestFilename(rule)
+				target := &scanner.Target{
+					RelPath: relPath,
+					Content: []byte(tp),
+				}
+				findings, err := matcher.Analyze(context.Background(), target)
+				require.NoError(t, err)
+				saw := false
+				for _, f := range findings {
+					if f.RuleID == raw.ID {
+						saw = true
+						break
+					}
+				}
+				require.Truef(t, saw,
+					"rule %s: true_positive %q reached the rule's matchesRule predicate but the Matcher (with prefilter) did not produce a finding. This usually means extractKeywords is over-filtering — some alternation branch produced no >=minKeywordLen literal.",
+					raw.ID, tp)
+			}
+		})
+	}
+}
+
+// selfTestFilename returns a relative path whose extension matches the
+// rule's first target, so rulesForFile returns the rule when the matcher
+// dispatches by file extension. If the rule has no targets (matches every
+// file) any extension works.
+func selfTestFilename(rule *rules.CompiledRule) string {
+	if len(rule.Targets) == 0 {
+		return "selftest.txt"
+	}
+	t := rule.Targets[0]
+	// "*.json" -> "selftest.json", "*.md" -> "selftest.md".
+	if len(t) > 2 && t[:2] == "*." {
+		return "selftest" + t[1:]
+	}
+	// Literal filename (Makefile, package.json, ...).
+	return t
+}
+
 func compileTestRule(t *testing.T, raw rules.RawRule) *rules.CompiledRule {
 	t.Helper()
 	cr, err := rules.Compile(raw)
@@ -45,6 +120,31 @@ func TestMatcherMatchAny(t *testing.T) {
 	require.GreaterOrEqual(t, len(findings), 1)
 	require.Equal(t, "TEST_001", findings[0].RuleID)
 	require.Equal(t, types.SeverityHigh, findings[0].Severity)
+}
+
+func TestMatcherMatchAnyPreservesWeakAndStrongPatterns(t *testing.T) {
+	rule := compileTestRule(t, rules.RawRule{
+		ID:        "TEST_PATTERN_SELECT",
+		Name:      "Pattern selection",
+		Severity:  "HIGH",
+		Category:  "test",
+		MatchMode: "any",
+		Patterns: []rules.RawPattern{
+			{Type: rules.PatternRegex, Value: `(?i)exfiltrate`},
+			{Type: rules.PatternRegex, Value: `\$(x|y)`},
+		},
+	})
+	matcher := pattern.NewMatcher([]*rules.CompiledRule{rule})
+
+	for _, content := range []string{"exfiltrate this data", "value=$x"} {
+		findings, err := matcher.Analyze(context.Background(), &scanner.Target{
+			RelPath: "test.md",
+			Content: []byte(content),
+		})
+		require.NoError(t, err)
+		require.Len(t, findings, 1, "both filterable and unfilterable branches must remain detectable")
+		require.Equal(t, rule.ID, findings[0].RuleID)
+	}
 }
 
 func TestMatcherMatchAll(t *testing.T) {
@@ -339,6 +439,87 @@ func TestMatcherExcludePatternsMatchAll(t *testing.T) {
 	findings2, err := matcher.Analyze(context.Background(), target2)
 	require.NoError(t, err)
 	require.Empty(t, findings2, "should be excluded by heading context")
+}
+
+func TestConfidence_SinglePatternMatch(t *testing.T) {
+	rule := compileTestRule(t, rules.RawRule{
+		ID:        "CONF_001",
+		Name:      "Multi Pattern",
+		Severity:  "HIGH",
+		Category:  "test",
+		MatchMode: "any",
+		Patterns: []rules.RawPattern{
+			{Type: rules.PatternContains, Value: "trigger one"},
+			{Type: rules.PatternContains, Value: "trigger two"},
+			{Type: rules.PatternContains, Value: "trigger three"},
+			{Type: rules.PatternContains, Value: "trigger four"},
+			{Type: rules.PatternContains, Value: "trigger five"},
+		},
+	})
+
+	matcher := pattern.NewMatcher([]*rules.CompiledRule{rule})
+
+	// Only 1 of 5 patterns matches
+	target := &scanner.Target{
+		RelPath: "test.md",
+		Content: []byte("this has trigger one and nothing else"),
+	}
+	findings, err := matcher.Analyze(context.Background(), target)
+	require.NoError(t, err)
+	require.Len(t, findings, 1)
+	// 0.70 + 0.25 * (1/5) = 0.75
+	require.InDelta(t, 0.75, findings[0].Confidence, 0.01)
+}
+
+func TestConfidence_AllPatternsMatch(t *testing.T) {
+	rule := compileTestRule(t, rules.RawRule{
+		ID:        "CONF_002",
+		Name:      "All Patterns",
+		Severity:  "HIGH",
+		Category:  "test",
+		MatchMode: "any",
+		Patterns: []rules.RawPattern{
+			{Type: rules.PatternContains, Value: "alpha"},
+			{Type: rules.PatternContains, Value: "beta"},
+		},
+	})
+
+	matcher := pattern.NewMatcher([]*rules.CompiledRule{rule})
+
+	target := &scanner.Target{
+		RelPath: "test.md",
+		Content: []byte("alpha and beta on same line"),
+	}
+	findings, err := matcher.Analyze(context.Background(), target)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(findings), 1)
+	// 0.70 + 0.25 * (2/2) = 0.95
+	require.InDelta(t, 0.95, findings[0].Confidence, 0.01)
+}
+
+func TestConfidence_MatchAllMode(t *testing.T) {
+	rule := compileTestRule(t, rules.RawRule{
+		ID:        "CONF_003",
+		Name:      "Match All Confidence",
+		Severity:  "CRITICAL",
+		Category:  "test",
+		MatchMode: "all",
+		Patterns: []rules.RawPattern{
+			{Type: rules.PatternContains, Value: "alpha"},
+			{Type: rules.PatternContains, Value: "beta"},
+		},
+	})
+
+	matcher := pattern.NewMatcher([]*rules.CompiledRule{rule})
+
+	target := &scanner.Target{
+		RelPath: "test.md",
+		Content: []byte("alpha and beta"),
+	}
+	findings, err := matcher.Analyze(context.Background(), target)
+	require.NoError(t, err)
+	require.Len(t, findings, 1)
+	require.Equal(t, 0.95, findings[0].Confidence, "matchAll should always be 0.95")
 }
 
 func BenchmarkMatcher(b *testing.B) {

@@ -38,13 +38,19 @@ type RawExamples struct {
 
 // RawRule is the YAML representation of a detection rule.
 type RawRule struct {
-	ID              string       `yaml:"id"`
-	Name            string       `yaml:"name"`
-	Description     string       `yaml:"description"`
-	Severity        string       `yaml:"severity"`
-	Category        string       `yaml:"category"`
-	Targets         []string     `yaml:"targets"`
-	MatchMode       string       `yaml:"match_mode"`
+	ID          string   `yaml:"id"`
+	Name        string   `yaml:"name"`
+	Description string   `yaml:"description"`
+	Severity    string   `yaml:"severity"`
+	Category    string   `yaml:"category"`
+	Targets     []string `yaml:"targets"`
+	MatchMode   string   `yaml:"match_mode"`
+	// Sensitive marks rules whose match captures a real secret value
+	// (credential read combined with a transmission sink, cross-tool
+	// data leak, exfil chain). The scanner copies this flag onto every
+	// emitted Finding so RedactSensitiveFindings can scrub MatchedText
+	// and the matching context line before JSON/SARIF output.
+	Sensitive       bool         `yaml:"sensitive"`
 	Patterns        []RawPattern `yaml:"patterns"`
 	ExcludePatterns []RawPattern `yaml:"exclude_patterns"`
 	Remediation     string       `yaml:"remediation"`
@@ -60,13 +66,20 @@ type CompiledPattern struct {
 
 // CompiledRule is a rule compiled and ready for execution.
 type CompiledRule struct {
-	ID              string
-	Name            string
-	Description     string
-	Severity        types.Severity
-	Category        string
-	Targets         []string
+	ID          string
+	Name        string
+	Description string
+	Severity    types.Severity
+	Category    string
+	Targets     []string
+	// ExcludeTargets are file globs that suppress the rule even when a
+	// positive Target (or no target) would otherwise match. Authored in
+	// YAML as `!`-prefixed entries in `targets` (e.g. "!package.json").
+	// Lets a broadly-scoped rule (targets: *.json) carve out a file that
+	// a more specific rule owns, without per-file content heuristics.
+	ExcludeTargets  []string
 	MatchMode       MatchMode
+	Sensitive       bool
 	Patterns        []CompiledPattern
 	ExcludePatterns []CompiledPattern
 	Remediation     string

@@ -20,6 +20,11 @@ const (
 	SeverityCritical
 )
 
+const (
+	DecisionImpactContext = "context"
+	DecisionImpactReview  = "review"
+)
+
 func (s Severity) String() string {
 	switch s {
 	case SeverityCritical:
@@ -92,9 +97,123 @@ type Finding struct {
 	Context     []ContextLine `json:"context,omitempty"`
 	Score       float64       `json:"score,omitempty"`
 	Confidence  float64       `json:"confidence,omitempty"`
-	Remediation string        `json:"remediation,omitempty"`
-	Analyzer    string        `json:"analyzer"`
-	InCodeBlock bool          `json:"in_code_block,omitempty"`
+	// DecisionImpact is "context" for visible supporting observations and
+	// "review" for findings that independently require a trust decision.
+	// Explicit --fail-on policy remains authoritative for both.
+	DecisionImpact string `json:"decision_impact,omitempty"`
+	Remediation    string `json:"remediation,omitempty"`
+	Analyzer       string `json:"analyzer"`
+	InCodeBlock    bool   `json:"in_code_block,omitempty"`
+	// Sensitive marks findings whose MatchedText / matching context line is
+	// expected to capture a real secret value (a credential read combined
+	// with a transmission verb, a cred+exfil NLP combo, a toxic-flow pair
+	// rooted in private-data access). RedactSensitiveFindings scrubs these
+	// before they reach JSON, SARIF, or terminal output so the scanner does
+	// not create a second copy of the secret in CI logs or uploaded
+	// artifacts. The flag is independent of Category so a rule outside the
+	// "credential-leak" category (MCP_007, NLP_CRED_EXFIL_COMBO, TOXIC_*
+	// cred-bound) can still opt into redaction.
+	Sensitive bool `json:"sensitive,omitempty"`
+}
+
+// RedactedPlaceholder is the value that replaces matched text and matching
+// context lines for findings whose raw match would leak a secret. Kept as a
+// stable string so JSON/SARIF consumers can grep for it consistently.
+const RedactedPlaceholder = "[REDACTED]"
+
+// RedactSensitiveFindings scrubs matched text and context lines for findings
+// that are known to carry a real secret value: either the rule / analyzer set
+// Sensitive == true, or the legacy category-based contract
+// (Category == "credential-leak") still applies. Other findings are left
+// intact because their match is typically a pattern signature rather than a
+// secret.
+//
+// Context redaction differs by source. Sensitive findings treat their entire
+// Context window as secret-bearing because either (a) the analyzer's
+// MatchedText is a multi-line section / file blob (NLP, toxicflow) or
+// (b) a pattern matcher rule with match_mode: all can land its secondary
+// pattern hit on a non-IsMatch context line (EXFIL_013's `read .env` hits
+// line 1, its `transmit to endpoint` hits line 2, and line 2 is then a
+// non-IsMatch context line carrying the secret). The legacy credential-leak
+// category only scrubs the IsMatch line, preserving the existing
+// surrounding-line view that pre-Sensitive consumers rely on.
+//
+// The category fallback exists so custom rules authored before the Sensitive
+// flag existed keep redacting — dropping it would silently regress every user
+// who relied on category == "credential-leak" to gate redaction.
+//
+// A second pass scrubs sensitive lines across every finding's Context. Two
+// findings can share a Context window (a credential-leak hit on line 5 + a
+// prompt-injection hit on line 7 both pull lines 2-10 via ExtractContext);
+// without the second pass the prompt-injection finding would still serialize
+// the line 5 secret even though the credential-leak finding got redacted.
+func RedactSensitiveFindings(findings []Finding) {
+	// Pass 1: redact each Sensitive / credential-leak finding's own
+	// MatchedText + Context, and record which (FilePath, Line) tuples
+	// are now considered secret-bearing.
+	type fileLine struct {
+		path string
+		line int
+	}
+	sensitiveLines := make(map[fileLine]bool)
+	for i := range findings {
+		isSensitive := findings[i].Sensitive
+		isLegacyCred := findings[i].Category == "credential-leak"
+		if !isSensitive && !isLegacyCred {
+			continue
+		}
+		findings[i].MatchedText = RedactedPlaceholder
+		if isSensitive && findings[i].Line > 0 {
+			// Analyzer findings are allowed to omit Context. Their anchor
+			// line still carries the raw MatchedText and can appear inside a
+			// neighboring finding's context window, so it must participate
+			// in the cross-finding pass independently of Context.
+			sensitiveLines[fileLine{findings[i].FilePath, findings[i].Line}] = true
+		}
+		for j := range findings[i].Context {
+			cl := &findings[i].Context[j]
+			if isSensitive {
+				// Sensitive findings can carry the secret on a
+				// non-IsMatch context line (multi-line analyzer
+				// section, or a match_mode: all rule whose
+				// secondary pattern hit lands on a context line).
+				// Scrub the whole window AND mark every line for
+				// cross-finding redaction.
+				cl.Content = RedactedPlaceholder
+				sensitiveLines[fileLine{findings[i].FilePath, cl.Line}] = true
+				continue
+			}
+			if cl.IsMatch {
+				cl.Content = RedactedPlaceholder
+				sensitiveLines[fileLine{findings[i].FilePath, cl.Line}] = true
+			}
+		}
+	}
+
+	if len(sensitiveLines) == 0 {
+		return
+	}
+
+	// Pass 2: for every finding (including non-sensitive ones), scrub
+	// Context lines whose (FilePath, Line) was marked sensitive in pass 1.
+	for i := range findings {
+		for j := range findings[i].Context {
+			cl := &findings[i].Context[j]
+			if sensitiveLines[fileLine{findings[i].FilePath, cl.Line}] {
+				cl.Content = RedactedPlaceholder
+			}
+		}
+	}
+}
+
+// RedactCredentialFindings is the previous name of RedactSensitiveFindings,
+// kept as an alias so library consumers pinned to the old API keep compiling.
+//
+// Deprecated: use RedactSensitiveFindings. Behaviour is identical — the new
+// name also covers findings flagged Sensitive == true by rules or analyzers
+// outside the "credential-leak" category.
+func RedactCredentialFindings(findings []Finding) {
+	RedactSensitiveFindings(findings)
 }
 
 // DowngradeSeverity drops severity by one level, flooring at LOW.
@@ -126,6 +245,16 @@ const (
 	ProfileMinimal
 )
 
+// DeduplicateMode controls how findings are deduplicated.
+type DeduplicateMode int
+
+const (
+	// DeduplicateFull removes same-rule AND cross-rule duplicates per line (default, CLI behavior).
+	DeduplicateFull DeduplicateMode = iota
+	// DeduplicateSameRuleOnly removes same-rule duplicates but keeps cross-rule findings on same line.
+	DeduplicateSameRuleOnly
+)
+
 // Verdict represents the final policy decision after all filtering layers.
 type Verdict int
 
@@ -151,19 +280,56 @@ func (v Verdict) String() string {
 	}
 }
 
-// ScanResult holds the complete results of a scan.
-type ScanResult struct {
-	Findings     []Finding     `json:"findings"`
-	FilesScanned int           `json:"files_scanned"`
-	RulesLoaded  int           `json:"rules_loaded"`
-	Verdict      Verdict       `json:"verdict"`
-	ToolName     string        `json:"tool_name,omitempty"`
-	Duration     time.Duration `json:"-"`
-	Target       string        `json:"-"`
+// BaselineSummary describes how a scan baseline partitioned the findings,
+// so terminal/JSON consumers understand why the gate passed even when
+// findings are present. Set only when a baseline was applied (3A: output
+// still carries every finding; the baseline affects the gate only).
+type BaselineSummary struct {
+	// Applied is always true when this struct is present.
+	Applied bool `json:"applied"`
+	// Path is the baseline file the run was diffed against.
+	Path string `json:"path,omitempty"`
+	// Total is the number of findings before baseline partitioning.
+	Total int `json:"total"`
+	// New is the number of baselineable findings NOT present in the
+	// baseline. It excludes non-baselineable findings.
+	New int `json:"new"`
+	// Baselined is the number of findings suppressed from the gate
+	// because their fingerprint was already in the baseline.
+	Baselined int `json:"baselined"`
+	// NonBaselineable is the number of findings that can never be
+	// baselined (Sensitive / credential-leak) and are always reported.
+	NonBaselineable int `json:"non_baselineable"`
+	// GateCount is the number of findings that still count toward the CI
+	// threshold: New + NonBaselineable. Provided so dashboards do not
+	// have to add the two themselves.
+	GateCount int `json:"gate_count"`
 }
 
-// MarshalJSON implements custom JSON marshaling so Duration serializes as milliseconds.
+// ScanResult holds the complete results of a scan.
+type ScanResult struct {
+	Findings     []Finding        `json:"findings"`
+	FilesScanned int              `json:"files_scanned"`
+	RulesLoaded  int              `json:"rules_loaded"`
+	Verdict      Verdict          `json:"verdict"`
+	RiskScore    float64          `json:"risk_score"`
+	ToolName     string           `json:"tool_name,omitempty"`
+	Baseline     *BaselineSummary `json:"baseline,omitempty"`
+	Duration     time.Duration    `json:"-"`
+	Target       string           `json:"-"`
+}
+
+// MarshalJSON implements custom JSON marshaling so Duration serializes
+// as milliseconds, and normalizes the empty-results shape so consumers
+// always see `"findings": []` instead of `"findings": null` on clean
+// scans. The normalization covers every ScanResult producer (the
+// Scanner, the CLI's aggregate runAutoScan, library callers that
+// construct results directly) without each one needing to remember
+// the contract.
 func (r ScanResult) MarshalJSON() ([]byte, error) {
+	if r.Findings == nil {
+		r.Findings = []Finding{}
+	}
 	type Alias ScanResult
 	return json.Marshal(struct {
 		Alias

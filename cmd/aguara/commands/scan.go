@@ -11,35 +11,44 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/garagon/aguara/discover"
+	"github.com/garagon/aguara/internal/baseline"
 	"github.com/garagon/aguara/internal/config"
-	"github.com/garagon/aguara/internal/update"
-	"github.com/garagon/aguara/internal/engine/nlp"
+	"github.com/garagon/aguara/internal/engine"
 	"github.com/garagon/aguara/internal/engine/pattern"
 	"github.com/garagon/aguara/internal/engine/rugpull"
-	"github.com/garagon/aguara/internal/engine/toxicflow"
 	"github.com/garagon/aguara/internal/output"
 	"github.com/garagon/aguara/internal/rules"
 	"github.com/garagon/aguara/internal/rules/builtin"
 	"github.com/garagon/aguara/internal/scanner"
 	"github.com/garagon/aguara/internal/state"
+	"github.com/garagon/aguara/internal/types"
 )
 
 var (
-	flagFailOn      string
-	flagCI          bool
-	flagVerbose     bool
-	flagChanged     bool
-	flagMonitor     bool
-	flagStatePath   string
-	flagAuto        bool
-	flagMaxFileSize string
-	flagToolName    string
-	flagProfile     string
+	flagFailOn        string
+	flagCI            bool
+	flagVerbose       bool
+	flagChanged       bool
+	flagMonitor       bool
+	flagStatePath     string
+	flagAuto          bool
+	flagMaxFileSize   string
+	flagToolName      string
+	flagProfile       string
+	flagNoRedact      bool
+	flagBaseline      string
+	flagWriteBaseline string
+	flagProjectPolicy string
 )
 
 var scanCmd = &cobra.Command{
-	Use:   "scan [path]",
-	Short: "Scan a directory for security issues",
+	Use:     "scan [path]",
+	GroupID: groupScan,
+	Short:   "Scan a directory for security issues",
+	Example: `  aguara scan ./skill                Scan a skill or MCP server directory
+  aguara scan . --severity high      Report only HIGH and CRITICAL findings
+  aguara scan . --fail-on high       Exit 1 when HIGH+ findings exist (CI gate)
+  aguara scan . --format sarif -o scan.sarif   For GitHub code scanning`,
 	Args: func(cmd *cobra.Command, args []string) error {
 		if flagAuto {
 			if len(args) > 0 {
@@ -63,36 +72,46 @@ func init() {
 	scanCmd.Flags().StringVar(&flagMaxFileSize, "max-file-size", "", "Maximum file size to scan (e.g. 50MB, 100MB; default 50MB, range 1MB-500MB)")
 	scanCmd.Flags().StringVar(&flagToolName, "tool-name", "", "Tool context for false-positive reduction (e.g. Bash, Edit, WebFetch)")
 	scanCmd.Flags().StringVar(&flagProfile, "profile", "", "Scan profile: strict (default), content-aware, minimal")
+	scanCmd.Flags().BoolVar(&flagNoRedact, "no-redact", false, "Keep raw matched text in credential-leak findings (default: redact to [REDACTED])")
+	scanCmd.Flags().StringVar(&flagBaseline, "baseline", "", "Gate only on findings NOT in this baseline file (fails closed if missing/malformed)")
+	scanCmd.Flags().StringVar(&flagWriteBaseline, "write-baseline", "", "Write current findings as a baseline to this file and exit 0 (skips sensitive findings)")
+	scanCmd.Flags().StringVar(&flagProjectPolicy, "project-policy", "auto", "Target policy: auto (trust local, ignore with --ci), trust, or ignore")
+	// Runtime errors (ErrThresholdExceeded after a successful scan,
+	// network failures on --auto) should not trigger Cobra's
+	// flag-usage block: a CI log that already says
+	// "Error: findings exceed severity threshold" then prints the
+	// full --help reads as a command-misuse error to non-technical
+	// readers. Flag-parse errors still surface with a clear error
+	// message; we just stop printing the usage block on top.
+	scanCmd.SilenceUsage = true
 	rootCmd.AddCommand(scanCmd)
 }
 
 func runScan(cmd *cobra.Command, args []string) error {
+	if err := validateBaselineFlags(); err != nil {
+		return err
+	}
 	if flagAuto {
 		return runAutoScan(cmd)
 	}
 
-	// Background update check
-	var updateMsg string
-	if !flagNoUpdateCheck {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if r := update.CheckLatest(Version, "garagon/aguara"); r != nil && r.NeedsUpdate() {
-				updateMsg = fmt.Sprintf("\nUpdate available: %s → %s\n", r.Latest, r.UpdateURL)
-			}
-		}()
-		defer func() {
-			<-done
-			if updateMsg != "" {
-				fmt.Fprint(os.Stderr, updateMsg)
-			}
-		}()
-	}
-
 	targetPath := args[0]
 
-	cfg := loadScanConfig(cmd, targetPath)
 	applyCIDefaults()
+	trustProjectPolicy, err := resolveProjectPolicy(flagProjectPolicy, !flagCI)
+	if err != nil {
+		return err
+	}
+	cfg := config.Config{}
+	if trustProjectPolicy {
+		cfg = loadScanConfig(cmd, targetPath)
+	}
+
+	// .aguara.yml `baseline:` feeds --baseline when the flag is unset
+	// and we are not establishing a new baseline.
+	if cfg.Baseline != "" && !cmd.Flags().Changed("baseline") && flagWriteBaseline == "" {
+		flagBaseline = cfg.Baseline
+	}
 
 	minSev, err := parseSeverityFlag()
 	if err != nil {
@@ -104,7 +123,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	s, store := buildScanner(compiled, cfg, minSev)
+	s, store := buildScanner(compiled, cfg, minSev, trustProjectPolicy)
 
 	sp := startSpinnerIfTerminal(s, "Discovering files...")
 
@@ -125,14 +144,62 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if !flagNoRedact {
+		types.RedactSensitiveFindings(result.Findings)
+	}
+
+	// Baseline runs after redaction. Only non-baselineable findings are
+	// redacted (Baselineable mirrors the redaction predicate), so every
+	// fingerprint is computed from intact, non-secret matched text.
+	gateFindings := result.Findings
+	if flagWriteBaseline != "" {
+		written, skipped, err := baseline.Write(flagWriteBaseline, result.Findings, Version)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "baseline: wrote %d fingerprint(s) to %s", written, flagWriteBaseline)
+		if skipped > 0 {
+			fmt.Fprintf(os.Stderr, "; %d sensitive finding(s) skipped (remain non-baselineable)", skipped)
+		}
+		fmt.Fprintln(os.Stderr)
+	} else if flagBaseline != "" {
+		set, err := baseline.Load(flagBaseline)
+		if err != nil {
+			return err
+		}
+		var summary types.BaselineSummary
+		gateFindings, summary = baseline.Apply(result.Findings, set, flagBaseline)
+		result.Baseline = &summary
+	}
+
 	if err := writeOutput(result); err != nil {
 		return err
 	}
 
-	return checkFailOnThreshold(result)
+	// Writing a baseline establishes accepted state; it never gates.
+	if flagWriteBaseline != "" {
+		return nil
+	}
+	return checkFailOnThresholdFindings(gateFindings)
+}
+
+// validateBaselineFlags enforces the baseline flag contract before any
+// scanning happens, so a misuse fails fast.
+func validateBaselineFlags() error {
+	if flagBaseline != "" && flagWriteBaseline != "" {
+		return fmt.Errorf("--baseline and --write-baseline are mutually exclusive")
+	}
+	if flagAuto && (flagBaseline != "" || flagWriteBaseline != "") {
+		return fmt.Errorf("baseline flags are not supported with --auto")
+	}
+	return nil
 }
 
 func runAutoScan(cmd *cobra.Command) error {
+	trustProjectPolicy, err := resolveProjectPolicy(flagProjectPolicy, false)
+	if err != nil {
+		return err
+	}
 	discovered, err := discover.Scan()
 	if err != nil {
 		return fmt.Errorf("discovery failed: %w", err)
@@ -171,7 +238,7 @@ func runAutoScan(cmd *cobra.Command) error {
 		return err
 	}
 
-	s, store := buildScanner(compiled, cfg, minSev)
+	s, store := buildScanner(compiled, cfg, minSev, trustProjectPolicy)
 
 	sp := startSpinnerIfTerminal(s, "Scanning configs...")
 
@@ -202,6 +269,10 @@ func runAutoScan(cmd *cobra.Command) error {
 		if err := store.Save(); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: saving state: %v\n", err)
 		}
+	}
+
+	if !flagNoRedact {
+		types.RedactSensitiveFindings(aggregate.Findings)
 	}
 
 	if err := writeOutput(aggregate); err != nil {
@@ -242,6 +313,19 @@ func applyCIDefaults() {
 	}
 	if os.Getenv("NO_COLOR") != "" {
 		flagNoColor = true
+	}
+}
+
+func resolveProjectPolicy(value string, autoTrust bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "auto":
+		return autoTrust, nil
+	case "trust":
+		return true, nil
+	case "ignore":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid --project-policy %q: choose auto, trust, or ignore", value)
 	}
 }
 
@@ -303,11 +387,10 @@ func loadAndCompileRules(cfg config.Config) ([]*rules.CompiledRule, error) {
 		}
 	}
 
-	disableList := append(cfg.DisableRules, flagDisableRules...)
-	if len(disableList) > 0 {
+	if disableList := collectDisabledRules(cfg); len(disableList) > 0 {
 		disabled := make(map[string]bool)
 		for _, id := range disableList {
-			disabled[strings.TrimSpace(id)] = true
+			disabled[id] = true
 		}
 		compiled = rules.FilterByIDs(compiled, disabled)
 	}
@@ -315,9 +398,34 @@ func loadAndCompileRules(cfg config.Config) ([]*rules.CompiledRule, error) {
 	return compiled, nil
 }
 
-func buildScanner(compiled []*rules.CompiledRule, cfg config.Config, minSev scanner.Severity) (*scanner.Scanner, *state.Store) {
+// collectDisabledRules merges the config file's disable_rules with the
+// --disable-rule flag, trims whitespace, and drops empties. Returned once so
+// both the pattern-rule filter and the scanner-pipeline filter see the same
+// canonical list — analyzer-emitted rule IDs (GHA_*, TOXIC_*, etc.) need the
+// pipeline-level filter because they never appear in the compiled rule list.
+func collectDisabledRules(cfg config.Config) []string {
+	raw := append([]string{}, cfg.DisableRules...)
+	raw = append(raw, flagDisableRules...)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, id := range raw {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func buildScanner(compiled []*rules.CompiledRule, cfg config.Config, minSev scanner.Severity, trustProjectPolicy bool) (*scanner.Scanner, *state.Store) {
 	s := scanner.New(flagWorkers)
 	s.SetMinSeverity(minSev)
+	s.SetProjectPolicyEnabled(trustProjectPolicy)
+	if disableList := collectDisabledRules(cfg); len(disableList) > 0 {
+		s.SetDisabledRules(disableList)
+	}
 	if len(cfg.Ignore) > 0 {
 		s.SetIgnorePatterns(cfg.Ignore)
 	}
@@ -355,8 +463,7 @@ func buildScanner(compiled []*rules.CompiledRule, cfg config.Config, minSev scan
 	}
 
 	s.RegisterAnalyzer(pattern.NewMatcher(compiled))
-	s.RegisterAnalyzer(nlp.NewInjectionAnalyzer())
-	s.RegisterAnalyzer(toxicflow.New())
+	engine.RegisterDefaults(s)
 
 	var store *state.Store
 	if flagMonitor {
@@ -404,7 +511,16 @@ func scanChangedFiles(ctx context.Context, s *scanner.Scanner, targetPath string
 	var targets []*scanner.Target
 	for _, relPath := range changedFiles {
 		absPath := filepath.Join(targetPath, relPath)
-		if _, err := os.Stat(absPath); err != nil {
+		// Lstat instead of Stat so a symlink doesn't resolve to its target.
+		// The normal directory walk already skips symlinks (internal/scanner/target.go
+		// in the walk callback); --changed gets file paths from git and must do the
+		// same check, otherwise a malicious symlink committed to the repo would make
+		// aguara read files outside the tree and surface their contents in findings.
+		info, err := os.Lstat(absPath)
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		targets = append(targets, &scanner.Target{
@@ -422,6 +538,16 @@ func scanChangedFiles(ctx context.Context, s *scanner.Scanner, targetPath string
 func writeOutput(result *scanner.ScanResult) error {
 	output.ToolVersion = Version
 
+	w := os.Stdout
+	if flagOutput != "" {
+		f, err := os.Create(flagOutput)
+		if err != nil {
+			return fmt.Errorf("creating output file: %w", err)
+		}
+		defer func() { _ = f.Close() }()
+		w = f
+	}
+
 	var formatter output.Formatter
 	switch strings.ToLower(flagFormat) {
 	case "json":
@@ -431,17 +557,11 @@ func writeOutput(result *scanner.ScanResult) error {
 	case "markdown", "md":
 		formatter = &output.MarkdownFormatter{}
 	default:
-		formatter = &output.TerminalFormatter{NoColor: flagNoColor, Verbose: flagVerbose}
-	}
-
-	w := os.Stdout
-	if flagOutput != "" {
-		f, err := os.Create(flagOutput)
-		if err != nil {
-			return fmt.Errorf("creating output file: %w", err)
+		formatter = &output.TerminalFormatter{
+			NoColor: flagNoColor,
+			Verbose: flagVerbose,
+			Width:   output.DetectWidth(w),
 		}
-		defer func() { _ = f.Close() }()
-		w = f
 	}
 
 	return formatter.Format(w, result)
@@ -453,7 +573,9 @@ func isTerminalFormat() bool {
 }
 
 func startSpinnerIfTerminal(s *scanner.Scanner, message string) *output.Spinner {
-	if !isTerminalFormat() {
+	// Animate only when stderr is an interactive terminal; piped or
+	// CI stderr would collect raw \r frames as log noise.
+	if !isTerminalFormat() || !output.IsTerminal(os.Stderr) {
 		return nil
 	}
 	sp := output.NewSpinner(os.Stderr)
@@ -537,6 +659,14 @@ func parseProfileFlag() (scanner.ScanProfile, error) {
 var ErrThresholdExceeded = fmt.Errorf("findings exceed severity threshold")
 
 func checkFailOnThreshold(result *scanner.ScanResult) error {
+	return checkFailOnThresholdFindings(result.Findings)
+}
+
+// checkFailOnThresholdFindings gates on the provided findings slice. The
+// baseline path passes the post-baseline gate set here while the full
+// finding list still goes to output (3A: output shows everything, the
+// baseline affects the gate only).
+func checkFailOnThresholdFindings(findings []scanner.Finding) error {
 	if flagFailOn == "" {
 		return nil
 	}
@@ -544,7 +674,7 @@ func checkFailOnThreshold(result *scanner.ScanResult) error {
 	if err != nil {
 		return fmt.Errorf("invalid --fail-on: %w", err)
 	}
-	for _, f := range result.Findings {
+	for _, f := range findings {
 		if f.Severity >= threshold {
 			return ErrThresholdExceeded
 		}

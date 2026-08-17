@@ -15,15 +15,16 @@ import (
 // ctxRadius is the number of context lines before and after a match.
 const ctxRadius = 3
 
-
 // Matcher implements the Analyzer interface using compiled pattern rules.
 // Rules are pre-grouped by target extension for fast lookup.
 // Contains patterns use Aho-Corasick multi-pattern matching for O(n+m) search.
+// A keyword pre-filter skips rules whose required literals don't appear in content.
 type Matcher struct {
 	allFileRules []*rules.CompiledRule            // rules with targets: [] (match all)
 	byExt        map[string][]*rules.CompiledRule // ".ext" -> rules targeting that ext
 	acAll        *acSearcher                      // AC automaton for allFileRules contains patterns
 	acByExt      map[string]*acSearcher           // AC automaton per extension group
+	pf           *prefilter                       // keyword pre-filter for all rules
 }
 
 // NewMatcher creates a new pattern matcher with the given compiled rules.
@@ -50,6 +51,8 @@ func NewMatcher(compiled []*rules.CompiledRule) *Matcher {
 			m.acByExt[ext] = ac
 		}
 	}
+	// Build keyword pre-filter from all rules (regex + contains)
+	m.pf = buildPrefilter(compiled)
 	return m
 }
 
@@ -79,13 +82,34 @@ func (m *Matcher) Analyze(ctx context.Context, target *scanner.Target) ([]scanne
 	// Collect applicable rules: allFileRules + extension-matched rules
 	applicable := m.rulesForFile(target.RelPath)
 
-	// Pre-filter: run Aho-Corasick to find which rules have contains matches.
-	// Rules with no contains hits and only contains patterns can be skipped entirely.
+	// Pre-filter: run keyword AC to find which rules could possibly match.
+	// Rules whose required literal substrings don't appear are skipped entirely.
+	candidatePatterns := m.pf.candidatePatternMasks(lowerContent)
+
+	// Secondary pre-filter: AC on contains patterns for exact substring pre-check.
 	acHitRules := m.acPrefilter(target.RelPath, lowerContent)
 
 	for _, rule := range applicable {
 		if ctx.Err() != nil {
 			return findings, ctx.Err()
+		}
+
+		// Skip rules whose keywords don't appear in content
+		patternMask := candidatePatterns[rule.ID]
+		if m.pf.unfiltered[rule.ID] {
+			patternMask = ^uint64(0)
+		}
+		if candidatePatterns != nil && !m.pf.unfiltered[rule.ID] {
+			switch rule.MatchMode {
+			case rules.MatchAll:
+				if patternMask != m.pf.allPatterns[rule.ID] {
+					continue
+				}
+			default:
+				if patternMask == 0 {
+					continue
+				}
+			}
 		}
 
 		// Skip rules that only have contains patterns and got no AC hits
@@ -95,14 +119,15 @@ func (m *Matcher) Analyze(ctx context.Context, target *scanner.Target) ([]scanne
 
 		switch rule.MatchMode {
 		case rules.MatchAny:
-			findings = append(findings, m.matchAny(rule, content, lowerContent, lines, target, cbMap)...)
+			findings = append(findings, m.matchAnySelected(rule, patternMask, content, lowerContent, lines, target, cbMap)...)
 		case rules.MatchAll:
 			findings = append(findings, m.matchAll(rule, content, lowerContent, lines, target, cbMap)...)
 		}
 	}
 
-	// Phase 4: decode base64/hex blobs and re-scan with same applicable rules
-	findings = append(findings, DecodeAndRescan(target, applicable, cbMap)...)
+	// Phase 4: decode base64/hex blobs and re-scan with all-target rules only.
+	// Extension-specific rules are irrelevant for decoded content (no file context).
+	findings = append(findings, DecodeAndRescan(target, m.allFileRules, cbMap)...)
 
 	return findings, nil
 }
@@ -169,16 +194,51 @@ func (m *Matcher) rulesForFile(relPath string) []*rules.CompiledRule {
 	if rules, ok := m.byExt[base]; ok {
 		result = append(result, rules...)
 	}
-	return result
+
+	// Apply `!`-prefixed exclude targets: a rule scoped broadly (e.g.
+	// *.json) can carve out a file owned by a more specific rule
+	// (e.g. !package.json). Filter in place; order is preserved.
+	kept := result[:0]
+	for _, r := range result {
+		if len(r.ExcludeTargets) > 0 && fileMatchesAnyGlob(r.ExcludeTargets, relPath, base) {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	return kept
 }
 
-func (m *Matcher) matchAny(rule *rules.CompiledRule, content, lowerContent string, lines []string, target *scanner.Target, cbMap []bool) []scanner.Finding {
+// fileMatchesAnyGlob reports whether relPath or its basename matches any
+// of the globs. Used for `!`-prefixed exclude targets; the simple
+// filepath.Match path is enough for the literal-filename and `*.ext`
+// exclusions rules use (no `**` support needed here).
+func fileMatchesAnyGlob(globs []string, relPath, base string) bool {
+	for _, g := range globs {
+		if matched, _ := filepath.Match(g, relPath); matched {
+			return true
+		}
+		if matched, _ := filepath.Match(g, base); matched {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Matcher) matchAnySelected(rule *rules.CompiledRule, patternMask uint64, content, lowerContent string, lines []string, target *scanner.Target, cbMap []bool) []scanner.Finding {
 	var findings []scanner.Finding
 	// Deduplicate findings by line to avoid reporting the same line from
 	// multiple patterns. Track which lines already have a finding.
 	seenLines := make(map[int]bool)
-	for _, pat := range rule.Patterns {
+	// Count how many distinct patterns produced at least one hit (for dynamic confidence)
+	hitPatterns := 0
+	for patternIndex, pat := range rule.Patterns {
+		if patternIndex < 64 && patternMask&(uint64(1)<<patternIndex) == 0 {
+			continue
+		}
 		hits := matchPattern(pat, content, lowerContent, lines)
+		if len(hits) > 0 {
+			hitPatterns++
+		}
 		for _, hit := range hits {
 			if seenLines[hit.line] {
 				continue
@@ -205,10 +265,20 @@ func (m *Matcher) matchAny(rule *rules.CompiledRule, content, lowerContent strin
 				Context:     types.ExtractContext(lines, hit.line, ctxRadius, ctxRadius),
 				Analyzer:    "pattern",
 				InCodeBlock: inCB,
-				Confidence:  0.85,
+				Sensitive:   rule.Sensitive,
+				Confidence:  0.85, // placeholder, updated below
 			})
 		}
 	}
+
+	// Dynamic confidence: 0.70 (1 of many patterns) to 0.95 (all patterns hit)
+	if len(findings) > 0 && len(rule.Patterns) > 0 {
+		conf := 0.70 + 0.25*(float64(hitPatterns)/float64(len(rule.Patterns)))
+		for i := range findings {
+			findings[i].Confidence = conf
+		}
+	}
+
 	return findings
 }
 
@@ -249,6 +319,7 @@ func (m *Matcher) matchAll(rule *rules.CompiledRule, content, lowerContent strin
 		Context:     types.ExtractContext(lines, firstHit.line, ctxRadius, ctxRadius),
 		Analyzer:    "pattern",
 		InCodeBlock: inCB,
+		Sensitive:   rule.Sensitive,
 		Confidence:  0.95,
 	}}
 }

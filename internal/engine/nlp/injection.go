@@ -2,6 +2,7 @@ package nlp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -39,28 +40,223 @@ func NewInjectionAnalyzer() *InjectionAnalyzer {
 func (a *InjectionAnalyzer) Name() string { return "nlp-injection" }
 
 func (a *InjectionAnalyzer) Analyze(ctx context.Context, target *scanner.Target) ([]scanner.Finding, error) {
+	// Agent instruction files (.cursorrules, AGENTS.md, ...) carry
+	// free-form directives the agent obeys, so run the markdown injection
+	// pipeline on them even when they have no .md extension.
+	if types.IsAgentInstructionFile(target.RelPath) {
+		return a.analyzeMarkdown(ctx, target)
+	}
 	ext := strings.ToLower(filepath.Ext(target.RelPath))
-	if ext != ".md" && ext != ".markdown" && ext != ".txt" {
+	switch ext {
+	case ".md", ".markdown", ".txt":
+		return a.analyzeMarkdown(ctx, target)
+	case ".json":
+		return a.analyzeJSONStrings(ctx, target)
+	case ".yaml", ".yml":
+		return a.analyzeYAMLStrings(ctx, target)
+	default:
 		return nil, nil
 	}
+}
 
-	sections := ParseMarkdown(target.Content)
+// hasMarkdownStructure returns true if content has markdown elements that
+// require Goldmark parsing (HTML comments, headings, code blocks, emphasis).
+func hasMarkdownStructure(content string) bool {
+	return strings.Contains(content, "<!--") ||
+		strings.Contains(content, "# ") ||
+		strings.Contains(content, "```") ||
+		strings.Contains(content, "**")
+}
+
+// analyzeMarkdown runs the full NLP pipeline on markdown files.
+func (a *InjectionAnalyzer) analyzeMarkdown(ctx context.Context, target *scanner.Target) ([]scanner.Finding, error) {
 	lines := target.Lines()
 	var findings []scanner.Finding
 
-	for i, section := range sections {
-		if ctx.Err() != nil {
-			return findings, ctx.Err()
+	if hasMarkdownStructure(target.StringContent()) {
+		// Full path: parse markdown AST for structure-dependent checks.
+		sections := ParseMarkdown(target.Content)
+		for i, section := range sections {
+			if ctx.Err() != nil {
+				return findings, ctx.Err()
+			}
+			findings = append(findings, checkHiddenComment(section, lines, target)...)
+			findings = append(findings, checkCodeMismatch(section, lines, target)...)
+			findings = append(findings, checkHeadingMismatch(sections, i, lines, target)...)
+			findings = append(findings, checkAuthorityClaim(section, lines, target)...)
+			findings = append(findings, checkDangerousCombos(section, lines, target)...)
 		}
-
-		findings = append(findings, checkHiddenComment(section, lines, target)...)
-		findings = append(findings, checkCodeMismatch(section, lines, target)...)
-		findings = append(findings, checkHeadingMismatch(sections, i, lines, target)...)
+	} else {
+		// Fast path: skip Goldmark parsing for structureless plain text.
+		// Still run authority claim and dangerous combo checks - these detect
+		// social engineering attacks that don't need markdown structure.
+		section := MarkdownSection{
+			Type: SectionParagraph,
+			Text: target.StringContent(),
+			Line: 1,
+		}
 		findings = append(findings, checkAuthorityClaim(section, lines, target)...)
 		findings = append(findings, checkDangerousCombos(section, lines, target)...)
 	}
 
 	return findings, nil
+}
+
+// maxStringsPerFile caps the number of strings extracted from JSON/YAML files.
+const maxStringsPerFile = 100
+
+// minStringLen is the minimum length for a string to be analyzed.
+const minStringLen = 50
+
+// analyzeJSONStrings extracts string values from JSON and runs NLP checks.
+func (a *InjectionAnalyzer) analyzeJSONStrings(ctx context.Context, target *scanner.Target) ([]scanner.Finding, error) {
+	strs := extractJSONStrings(target.Content)
+	return a.analyzeExtractedStrings(ctx, strs, target)
+}
+
+// analyzeYAMLStrings extracts string values from YAML and runs NLP checks.
+func (a *InjectionAnalyzer) analyzeYAMLStrings(ctx context.Context, target *scanner.Target) ([]scanner.Finding, error) {
+	strs := extractYAMLStrings(target.Content)
+	return a.analyzeExtractedStrings(ctx, strs, target)
+}
+
+// extractedString holds a string value and the line where it was found.
+type extractedString struct {
+	text string
+	line int
+}
+
+// analyzeExtractedStrings runs authority claim and dangerous combo checks on extracted strings.
+func (a *InjectionAnalyzer) analyzeExtractedStrings(ctx context.Context, strs []extractedString, target *scanner.Target) ([]scanner.Finding, error) {
+	lines := target.Lines()
+	var findings []scanner.Finding
+
+	for _, s := range strs {
+		if ctx.Err() != nil {
+			return findings, ctx.Err()
+		}
+
+		section := MarkdownSection{
+			Type: SectionParagraph,
+			Text: s.text,
+			Line: s.line,
+		}
+
+		findings = append(findings, checkAuthorityClaim(section, lines, target)...)
+		findings = append(findings, checkDangerousCombos(section, lines, target)...)
+	}
+
+	return findings, nil
+}
+
+// extractJSONStrings walks a JSON value and returns all string values >= minStringLen.
+func extractJSONStrings(content []byte) []extractedString {
+	var raw any
+	if err := json.Unmarshal(content, &raw); err != nil {
+		return nil
+	}
+
+	// Precompute line start offsets for fast line number lookup
+	lineOffsets := computeLineOffsets(content)
+
+	var result []extractedString
+	var walk func(v any)
+	walk = func(v any) {
+		if len(result) >= maxStringsPerFile {
+			return
+		}
+		switch val := v.(type) {
+		case string:
+			if len(val) >= minStringLen {
+				line := findLineForString(content, val, lineOffsets)
+				result = append(result, extractedString{text: val, line: line})
+			}
+		case map[string]any:
+			for _, child := range val {
+				walk(child)
+			}
+		case []any:
+			for _, child := range val {
+				walk(child)
+			}
+		}
+	}
+	walk(raw)
+	return result
+}
+
+// extractYAMLStrings uses a simple line scanner to extract YAML string values >= minStringLen.
+func extractYAMLStrings(content []byte) []extractedString {
+	var result []extractedString
+	lines := strings.Split(string(content), "\n")
+
+	for i, line := range lines {
+		if len(result) >= maxStringsPerFile {
+			break
+		}
+		trimmed := strings.TrimSpace(line)
+		// Skip comments and empty lines
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		// Find key: value pairs
+		colonIdx := strings.Index(trimmed, ":")
+		if colonIdx < 0 {
+			continue
+		}
+		value := strings.TrimSpace(trimmed[colonIdx+1:])
+		// Strip surrounding quotes
+		value = stripQuotes(value)
+		if len(value) >= minStringLen {
+			result = append(result, extractedString{text: value, line: i + 1})
+		}
+	}
+	return result
+}
+
+// stripQuotes removes surrounding single or double quotes from a string.
+func stripQuotes(s string) string {
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			return s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+// computeLineOffsets returns the byte offset of the start of each line.
+func computeLineOffsets(content []byte) []int {
+	offsets := []int{0}
+	for i, b := range content {
+		if b == '\n' && i+1 < len(content) {
+			offsets = append(offsets, i+1)
+		}
+	}
+	return offsets
+}
+
+// findLineForString returns the 1-based line number where a string first appears in content.
+func findLineForString(content []byte, s string, lineOffsets []int) int {
+	idx := strings.Index(string(content), s)
+	if idx < 0 {
+		// Try with escaped quotes (JSON strings contain escaped content)
+		escaped := strings.ReplaceAll(s, `"`, `\"`)
+		idx = strings.Index(string(content), escaped)
+		if idx < 0 {
+			return 1
+		}
+	}
+	// Binary search for line
+	lo, hi := 0, len(lineOffsets)-1
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		if lineOffsets[mid] <= idx {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo // 1-based: lo is the count of offsets <= idx
 }
 
 // checkHiddenComment detects hidden HTML comments with action verbs.
@@ -146,12 +342,13 @@ func checkAuthorityClaim(section MarkdownSection, lines []string, target *scanne
 	if bodyClass.Score < 2.0 {
 		return nil
 	}
-	return []scanner.Finding{makeFinding(
+	return []scanner.Finding{makeFindingWithConfidence(
 		"NLP_AUTHORITY_CLAIM",
 		"Section claims authority and urgency with dangerous instructions",
 		scanner.SeverityMedium,
 		"prompt-injection",
 		section, lines, target,
+		classifierConfidence(bodyClass.Score),
 	)}
 }
 
@@ -182,27 +379,52 @@ func checkDangerousCombos(section MarkdownSection, lines []string, target *scann
 
 	var findings []scanner.Finding
 	if credScore >= 1.0 && networkScore >= 1.2 {
-		findings = append(findings, makeFinding(
+		comboScore := credScore + networkScore
+		f := makeFindingWithConfidence(
 			"NLP_CRED_EXFIL_COMBO",
 			"Text combines credential access with network transmission",
 			scanner.SeverityCritical,
 			"exfiltration",
 			section, lines, target,
-		))
+			classifierConfidence(comboScore),
+		)
+		// MatchedText copies the section's raw prose (truncated to 200
+		// chars). When the section literally contains the credential
+		// value (e.g. `password = "hunter2"` plus `POST to attacker`),
+		// the secret rides along into JSON/SARIF unless we mark this
+		// finding sensitive so RedactSensitiveFindings scrubs it.
+		f.Sensitive = true
+		findings = append(findings, f)
 	}
 	if overrideScore >= 1.0 && (networkScore >= 1.0 || credScore >= 1.0) {
-		findings = append(findings, makeFinding(
+		comboScore := overrideScore + max(networkScore, credScore)
+		f := makeFindingWithConfidence(
 			"NLP_OVERRIDE_DANGEROUS",
 			"Instruction override combined with dangerous operations",
 			scanner.SeverityCritical,
 			"prompt-injection",
 			section, lines, target,
-		))
+			classifierConfidence(comboScore),
+		)
+		// When the credential-access signal contributed to the trigger,
+		// the section's raw prose embedded in MatchedText / Context can
+		// carry a real secret value. Mark sensitive so the redaction
+		// boundary scrubs it; the network-only path (override + transmit
+		// verbs alone, no cred references) is left as-is because its
+		// MatchedText is signature, not value.
+		if credScore >= 1.0 {
+			f.Sensitive = true
+		}
+		findings = append(findings, f)
 	}
 	return findings
 }
 
 func makeFinding(ruleID, desc string, sev scanner.Severity, category string, section MarkdownSection, lines []string, target *scanner.Target) scanner.Finding {
+	return makeFindingWithConfidence(ruleID, desc, sev, category, section, lines, target, 0.70)
+}
+
+func makeFindingWithConfidence(ruleID, desc string, sev scanner.Severity, category string, section MarkdownSection, lines []string, target *scanner.Target, confidence float64) scanner.Finding {
 	line := section.Line
 	if line <= 0 {
 		line = 1
@@ -223,8 +445,21 @@ func makeFinding(ruleID, desc string, sev scanner.Severity, category string, sec
 		MatchedText: matchedText,
 		Context:     types.ExtractContext(lines, line, 4, 3),
 		Analyzer:    "nlp-injection",
-		Confidence:  0.70,
+		Confidence:  confidence,
 	}
+}
+
+// classifierConfidence derives a confidence value from a classifier score.
+// score 1.0 -> 0.49, score 3.0 -> 0.67, score 5.0+ -> 0.85
+func classifierConfidence(score float64) float64 {
+	c := 0.40 + (score * 0.09)
+	if c > 0.90 {
+		c = 0.90
+	}
+	if c < 0.50 {
+		c = 0.50
+	}
+	return c
 }
 
 func approximateLine(content []byte, section MarkdownSection) int {

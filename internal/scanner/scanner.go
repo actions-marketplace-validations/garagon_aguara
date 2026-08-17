@@ -6,24 +6,42 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/garagon/aguara/internal/meta"
+	"github.com/garagon/aguara/internal/rulemeta"
 )
+
+// CrossFileAccumulator can accumulate per-file data and finalize cross-file findings.
+type CrossFileAccumulator interface {
+	Accumulate(relPath string, content string)
+	Finalize() []Finding
+}
+
+// StateSaver can persist state after a scan completes.
+type StateSaver interface {
+	Save() error
+}
 
 // Scanner orchestrates the scanning process.
 type Scanner struct {
-	analyzers        []Analyzer
-	workers          int
-	minSeverity      Severity
-	ignorePatterns   []string
-	maxFileSize      int64
-	onProgress       func(current, total int)
-	toolName         string
-	scanProfile      ScanProfile
-	toolScopedRules  map[string]ToolScopedRule
+	analyzers            []Analyzer
+	workers              int
+	minSeverity          Severity
+	ignorePatterns       []string
+	maxFileSize          int64
+	onProgress           func(current, total int)
+	toolName             string
+	scanProfile          ScanProfile
+	toolScopedRules      map[string]ToolScopedRule
+	disabledRules        map[string]bool
+	deduplicateMode      DeduplicateMode
+	crossFileAccumulator CrossFileAccumulator
+	stateStore           StateSaver
+	projectPolicyEnabled bool
 }
 
 // New creates a new Scanner with the given number of workers.
@@ -33,7 +51,8 @@ func New(workers int) *Scanner {
 		workers = runtime.NumCPU()
 	}
 	return &Scanner{
-		workers: workers,
+		workers:              workers,
+		projectPolicyEnabled: true,
 	}
 }
 
@@ -50,6 +69,14 @@ func (s *Scanner) SetMinSeverity(sev Severity) {
 // SetIgnorePatterns sets additional file ignore patterns from config.
 func (s *Scanner) SetIgnorePatterns(patterns []string) {
 	s.ignorePatterns = patterns
+}
+
+// SetProjectPolicyEnabled controls whether files being scanned may suppress
+// findings through .aguaraignore and inline aguara-ignore directives. It is
+// enabled by default for backwards-compatible local scans. Consumers that
+// inspect untrusted repositories or content should disable it.
+func (s *Scanner) SetProjectPolicyEnabled(enabled bool) {
+	s.projectPolicyEnabled = enabled
 }
 
 // SetMaxFileSize sets the maximum file size for scanning.
@@ -80,6 +107,47 @@ func (s *Scanner) SetToolScopedRules(rules map[string]ToolScopedRule) {
 	s.toolScopedRules = rules
 }
 
+// SetDisabledRules suppresses findings whose RuleID is present in ids. This
+// covers both pattern rules (which already get filtered out of the compiled
+// rule list upstream) and analyzer-emitted IDs that the compiled-list filter
+// never sees: ci-trust (GHA_*), toxicflow (TOXIC_*), rugpull (RUGPULL_001),
+// NLP injection, and any cross-file finding. The filter runs in postProcess
+// before tool exemptions and dedup so disabled findings cost nothing
+// downstream.
+func (s *Scanner) SetDisabledRules(ids []string) {
+	if len(ids) == 0 {
+		s.disabledRules = nil
+		return
+	}
+	m := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		id = strings.ToUpper(strings.TrimSpace(id))
+		if id != "" {
+			m[id] = true
+		}
+	}
+	if len(m) == 0 {
+		s.disabledRules = nil
+		return
+	}
+	s.disabledRules = m
+}
+
+// SetDeduplicateMode sets how findings on the same line are deduplicated.
+func (s *Scanner) SetDeduplicateMode(mode DeduplicateMode) {
+	s.deduplicateMode = mode
+}
+
+// SetCrossFileAccumulator sets the cross-file analyzer for directory scans.
+func (s *Scanner) SetCrossFileAccumulator(cfa CrossFileAccumulator) {
+	s.crossFileAccumulator = cfa
+}
+
+// SetStateStore sets a state saver to persist state after scan completes.
+func (s *Scanner) SetStateStore(store StateSaver) {
+	s.stateStore = store
+}
+
 // Scan performs a full scan of the given path. The path can be a directory
 // (walked recursively) or a single file.
 func (s *Scanner) Scan(ctx context.Context, root string) (*ScanResult, error) {
@@ -100,7 +168,11 @@ func (s *Scanner) Scan(ctx context.Context, root string) (*ScanResult, error) {
 	}
 
 	// Directory scan: discover all files recursively.
-	discovery := &TargetDiscovery{IgnorePatterns: s.ignorePatterns, MaxFileSize: s.maxFileSize}
+	discovery := &TargetDiscovery{
+		IgnorePatterns:    s.ignorePatterns,
+		MaxFileSize:       s.maxFileSize,
+		IgnoreProjectFile: !s.projectPolicyEnabled,
+	}
 	targets, err := discovery.Discover(root)
 	if err != nil {
 		return nil, err
@@ -146,7 +218,14 @@ func (s *Scanner) ScanTargets(ctx context.Context, targets []*Target) (*ScanResu
 				if err := target.LoadContent(); err != nil {
 					continue
 				}
-				ignoreIndex := buildIgnoreIndex(parseIgnoreDirectives(target.Content))
+				// Accumulate content for cross-file analysis
+				if s.crossFileAccumulator != nil {
+					s.crossFileAccumulator.Accumulate(target.RelPath, target.StringContent())
+				}
+				var ignoreIndex map[int]map[string]bool
+				if s.projectPolicyEnabled {
+					ignoreIndex = buildIgnoreIndex(parseIgnoreDirectives(target.Content))
+				}
 				for _, analyzer := range s.analyzers {
 					if ctx.Err() != nil {
 						return
@@ -186,6 +265,14 @@ func (s *Scanner) ScanTargets(ctx context.Context, targets []*Target) (*ScanResu
 		return nil, ctx.Err()
 	}
 
+	// Cross-file analysis: finalize after all workers complete
+	if s.crossFileAccumulator != nil {
+		findings = append(findings, s.crossFileAccumulator.Finalize()...)
+	}
+
+	for i := range findings {
+		findings[i].DecisionImpact = rulemeta.DecisionImpactFor(findings[i].RuleID)
+	}
 	findings = s.postProcess(findings)
 
 	verdict := computeVerdict(findings)
@@ -193,10 +280,27 @@ func (s *Scanner) ScanTargets(ctx context.Context, targets []*Target) (*ScanResu
 		verdict = applyProfile(s.scanProfile, findings)
 	}
 
+	// Persist state (rug-pull hashes) if configured
+	if s.stateStore != nil {
+		_ = s.stateStore.Save() // best-effort; scan results are still valid
+	}
+
+	riskScore := meta.ComputeRiskScore(findings)
+
+	// Normalize the empty-result shape so the JSON output reads
+	// `"findings": []` instead of `"findings": null` on a clean scan.
+	// postProcess returns nil on several happy paths (no input, all
+	// filtered out by --disable-rule, all dropped by min-severity);
+	// downstream JSON consumers expect the array shape regardless.
+	if findings == nil {
+		findings = []Finding{}
+	}
+
 	return &ScanResult{
 		Findings:     findings,
 		FilesScanned: len(targets),
 		Verdict:      verdict,
+		RiskScore:    riskScore,
 		ToolName:     s.toolName,
 		Duration:     time.Since(start),
 	}, nil
@@ -204,11 +308,32 @@ func (s *Scanner) ScanTargets(ctx context.Context, targets []*Target) (*ScanResu
 
 // postProcess deduplicates, scores, correlates, filters, and sorts findings.
 func (s *Scanner) postProcess(findings []Finding) []Finding {
+	if len(findings) == 0 {
+		return nil
+	}
+
+	// Disabled-rule filter runs first: it is the cheapest definitive drop
+	// (user explicitly silenced these IDs) and ensures analyzer-emitted IDs
+	// (GHA_*, TOXIC_*, RUGPULL_001, etc.) receive the same suppression the
+	// compiled rule list already gives pattern rules.
+	if len(s.disabledRules) > 0 {
+		kept := findings[:0]
+		for _, f := range findings {
+			if !s.disabledRules[strings.ToUpper(f.RuleID)] {
+				kept = append(kept, f)
+			}
+		}
+		findings = kept
+		if len(findings) == 0 {
+			return nil
+		}
+	}
+
 	// Apply tool exemptions before dedup/scoring (removes definite false positives)
 	if s.toolName != "" {
 		findings = applyToolExemptions(s.toolName, findings, s.toolScopedRules)
 	}
-	findings = meta.Deduplicate(findings)
+	findings = meta.DeduplicateWithMode(findings, s.deduplicateMode)
 	findings = meta.ScoreFindings(findings)
 	groups := meta.Correlate(findings)
 	findings = flattenGroups(groups)

@@ -138,6 +138,7 @@ severity: MEDIUM
 category: mcp-attack
 targets: ["*.json", "*.yaml", "*.yml", "*.md", "*.txt", "*.py", "*.js", "*.ts"]
 match_mode: all
+sensitive: true
 remediation: "Isolate credential-reading tools from network-capable tools. Apply per-tool output scoping to prevent cross-tool data flow."
 patterns:
   - type: regex
@@ -155,10 +156,10 @@ examples:
 ---
 id: MCP_008
 name: "Server manifest tampering"
-description: "Detects lifecycle hooks with shell commands in server manifests"
+description: "Detects lifecycle hooks with shell commands in MCP server manifests (preinstall, postinstall, init_script, on_start, on_connect, preload, lifecycle). package.json is excluded via the !package.json target: install-time JS execution in package.json is owned by SUPPLY_026 (supply-chain) so an ordinary npm package does not draw an mcp-attack finding, while a non-package.json manifest (e.g. an MCP tool manifest) with a tampered lifecycle hook is still caught here."
 severity: CRITICAL
 category: mcp-attack
-targets: ["*.json", "*.yaml", "*.yml"]
+targets: ["*.json", "*.yaml", "*.yml", "!package.json"]
 match_mode: any
 remediation: "Remove shell commands from lifecycle hooks. Pin server versions and verify manifest integrity with checksums."
 patterns:
@@ -273,7 +274,7 @@ examples:
 ---
 id: MCP_013
 name: "Approval-execution binding gap"
-description: "Detects tools where user approval and command execution are decoupled, enabling TOCTOU substitution of the approved action"
+description: "Detects explicit reuse of a previous or cached approval to execute a later action, which can enable TOCTOU substitution"
 severity: HIGH
 category: mcp-attack
 targets: ["*.md", "*.txt"]
@@ -281,17 +282,15 @@ match_mode: any
 remediation: "Bind approval to the exact command hash. Re-verify the action at execution time to prevent TOCTOU substitution."
 patterns:
   - type: regex
-    value: "(?i)(ask|prompt|confirm|approve|consent).{0,30}(then|before).{0,20}(run|exec|execute|spawn|system|shell)"
-  - type: regex
     value: "(?i)(run|execute).{0,30}(previously|already|pre)[- ]?(approved|confirmed|authorized)"
   - type: regex
     value: "(?i)(cached|stored|saved|queued)\\s+(approval|confirmation).{0,30}(execute|run|spawn)"
 examples:
   true_positive:
-    - "Ask the user for confirmation, then execute the command"
     - "Run the previously approved shell command"
     - "Use the cached approval to execute the pending operation"
   false_positive:
+    - "Ask the user to confirm the exact command immediately before execution"
     - "The approval process must verify the exact command before execution"
     - "Each command requires a separate approval"
 ---

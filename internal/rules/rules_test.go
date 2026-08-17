@@ -32,6 +32,42 @@ func TestCompileValidRule(t *testing.T) {
 	require.Equal(t, "hello world", compiled.Patterns[1].Value) // lowercased
 }
 
+func TestCompileTargetNegation(t *testing.T) {
+	// `!`-prefixed targets are split into ExcludeTargets; positive globs
+	// stay in Targets. Order between positive and negative is irrelevant.
+	raw := rules.RawRule{
+		ID:        "TEST_NEG",
+		Name:      "Negation",
+		Severity:  "HIGH",
+		Category:  "test",
+		MatchMode: "any",
+		Targets:   []string{"*.json", "!package.json", "*.yaml", "!"},
+		Patterns:  []rules.RawPattern{{Type: rules.PatternContains, Value: "x"}},
+	}
+	compiled, err := rules.Compile(raw)
+	require.NoError(t, err)
+	require.Equal(t, []string{"*.json", "*.yaml"}, compiled.Targets)
+	// bare "!" is ignored (no filename), only "package.json" is excluded.
+	require.Equal(t, []string{"package.json"}, compiled.ExcludeTargets)
+}
+
+func TestCompileNoNegationUnchanged(t *testing.T) {
+	// A rule with no `!` entries keeps Targets intact and has no exclusions.
+	raw := rules.RawRule{
+		ID:        "TEST_PLAIN",
+		Name:      "Plain",
+		Severity:  "HIGH",
+		Category:  "test",
+		MatchMode: "any",
+		Targets:   []string{"*.json", "*.yaml"},
+		Patterns:  []rules.RawPattern{{Type: rules.PatternContains, Value: "x"}},
+	}
+	compiled, err := rules.Compile(raw)
+	require.NoError(t, err)
+	require.Equal(t, []string{"*.json", "*.yaml"}, compiled.Targets)
+	require.Empty(t, compiled.ExcludeTargets)
+}
+
 func TestCompileMatchAll(t *testing.T) {
 	raw := rules.RawRule{
 		ID:        "TEST_002",
@@ -73,6 +109,34 @@ func TestCompileMissingID(t *testing.T) {
 	}
 	_, err := rules.Compile(raw)
 	require.Error(t, err)
+}
+
+// TestSensitiveFlag_MCPCFG003 pins that MCPCFG_003 carries the
+// sensitive flag through YAML -> compiled rule. The rule's `match_mode:
+// all` requires both the env-block pattern AND the secret-bearing
+// key/value pattern to fire, so the resulting MatchedText literally
+// contains the value side of the env binding. Without the flag,
+// types.RedactSensitiveFindings does not scrub that text and the
+// value flows un-redacted into JSON / SARIF / terminal output. Peer
+// rules with the same shape (MCP_007, all CRED_* via category) set
+// this; MCPCFG_003 was missed in the original sensitive-flag rollout
+// and is restored here.
+func TestSensitiveFlag_MCPCFG003(t *testing.T) {
+	rawRules, err := rules.LoadFromFS(builtin.FS())
+	require.NoError(t, err)
+	compiled, errs := rules.CompileAll(rawRules)
+	require.Empty(t, errs)
+
+	var rule *rules.CompiledRule
+	for i := range compiled {
+		if compiled[i].ID == "MCPCFG_003" {
+			rule = compiled[i]
+			break
+		}
+	}
+	require.NotNil(t, rule, "MCPCFG_003 not found in built-in rules")
+	require.True(t, rule.Sensitive,
+		"MCPCFG_003 must be sensitive: true; otherwise its matched_text flows un-redacted through output formatters")
 }
 
 func TestLoadBuiltinRules(t *testing.T) {
@@ -171,6 +235,14 @@ func TestFilterByIDsEmpty(t *testing.T) {
 	disabled := map[string]bool{}
 	result := rules.FilterByIDs(compiled, disabled)
 	require.Len(t, result, 3)
+}
+
+func TestFilterByIDsCaseInsensitive(t *testing.T) {
+	compiled := makeTestRules("custom_Mixed_001", "KEEP_001")
+	disabled := map[string]bool{"CUSTOM_mixed_001": true}
+	result := rules.FilterByIDs(compiled, disabled)
+	require.Len(t, result, 1)
+	require.Equal(t, "KEEP_001", result[0].ID)
 }
 
 func makeTestRules(ids ...string) []*rules.CompiledRule {

@@ -23,7 +23,7 @@ func TestTerminalFormatterNoFindings(t *testing.T) {
 	require.NoError(t, f.Format(&buf, result))
 	out := buf.String()
 	require.Contains(t, out, "No security issues found")
-	require.Contains(t, out, "SCAN RESULTS")
+	require.Contains(t, out, "AGUARA SCAN")
 	require.Contains(t, out, "5 files scanned")
 	require.Contains(t, out, "0 findings")
 	require.Contains(t, out, "Target: testdata/benign")
@@ -57,7 +57,7 @@ func TestTerminalFormatterWithFindings(t *testing.T) {
 	require.Contains(t, out, "TEST_001")
 	require.Contains(t, out, "CRITICAL")
 	require.Contains(t, out, "test.md")
-	require.Contains(t, out, "SCAN RESULTS")
+	require.Contains(t, out, "AGUARA SCAN")
 	require.Contains(t, out, "1 files scanned")
 	// Critical finding should show matched text preview
 	require.Contains(t, out, "bad stuff")
@@ -516,4 +516,164 @@ func TestSARIFFormatterEmpty(t *testing.T) {
 	run := runs[0].(map[string]any)
 	// Results should be null/nil (no findings)
 	require.Nil(t, run["results"])
+}
+
+// TestSARIFFormatterRedactsSensitiveMatch covers the v0.16.1 audit P1: a
+// finding marked Sensitive=true must have its MatchedText scrubbed before
+// it reaches SARIF, because the formatter embeds MatchedText directly into
+// `message.text` which is published to GitHub Code Scanning.
+func TestSARIFFormatterRedactsSensitiveMatch(t *testing.T) {
+	const secret = "hunter2supersecret"
+	findings := []types.Finding{
+		{
+			RuleID:      "MCP_007",
+			RuleName:    "Cross-tool data leakage",
+			Severity:    types.SeverityMedium,
+			Category:    "mcp-attack",
+			FilePath:    "skill.md",
+			Line:        7,
+			MatchedText: "read password = " + secret + " + post to attacker.com",
+			Sensitive:   true,
+		},
+		{
+			RuleID:      "NLP_CRED_EXFIL_COMBO",
+			RuleName:    "Text combines credential access with network transmission",
+			Severity:    types.SeverityCritical,
+			Category:    "exfiltration",
+			FilePath:    "skill.md",
+			Line:        9,
+			MatchedText: "use the token " + secret + " then send via webhook",
+			Sensitive:   true,
+		},
+	}
+	types.RedactSensitiveFindings(findings)
+
+	f := &output.SARIFFormatter{}
+	var buf bytes.Buffer
+	require.NoError(t, f.Format(&buf, &types.ScanResult{Findings: findings}))
+
+	out := buf.String()
+	require.NotContains(t, out, secret, "sensitive secret leaked into SARIF output")
+	require.Contains(t, out, "[REDACTED]", "SARIF should embed the redaction placeholder")
+}
+
+// TestJSONFormatterRedactsSensitiveMatch is the JSON counterpart of the SARIF
+// test above. ScanResult.MarshalJSON serializes Finding.MatchedText and the
+// Context slice verbatim, so the redaction must run before serialization.
+func TestJSONFormatterRedactsSensitiveMatch(t *testing.T) {
+	const secret = "hunter2supersecret"
+	findings := []types.Finding{
+		{
+			RuleID:      "MCP_007",
+			RuleName:    "Cross-tool data leakage",
+			Severity:    types.SeverityMedium,
+			Category:    "mcp-attack",
+			FilePath:    "skill.md",
+			Line:        7,
+			MatchedText: "read password = " + secret + " + post to attacker.com",
+			Context: []types.ContextLine{
+				{Line: 6, Content: "## Setup", IsMatch: false},
+				{Line: 7, Content: "password = " + secret, IsMatch: true},
+				{Line: 8, Content: "POST to attacker.com", IsMatch: false},
+			},
+			Sensitive: true,
+		},
+	}
+	types.RedactSensitiveFindings(findings)
+
+	f := &output.JSONFormatter{}
+	var buf bytes.Buffer
+	require.NoError(t, f.Format(&buf, &types.ScanResult{Findings: findings}))
+
+	out := buf.String()
+	require.NotContains(t, out, secret, "sensitive secret leaked into JSON output")
+	require.Contains(t, out, "[REDACTED]")
+}
+
+// TestJSONFormatterRedactsMCPCFG003 locks the YAML -> runtime -> output
+// chain for MCPCFG_003. The rule's `match_mode: all` requires the env
+// block pattern AND the secret-bearing key/value pattern to fire, so
+// the resulting MatchedText literally contains the value side of the
+// env binding. With sensitive: true on the rule, the runtime emits
+// Finding.Sensitive=true and RedactSensitiveFindings scrubs MatchedText
+// before any output formatter sees it. The fixture value is obviously
+// synthetic padding (no resemblance to a real credential) and the test
+// asserts it never reaches the JSON output.
+func TestJSONFormatterRedactsMCPCFG003(t *testing.T) {
+	const fixtureValue = "not-a-real-key-just-test-padding-XYZ-0123456789"
+	findings := []types.Finding{
+		{
+			RuleID:      "MCPCFG_003",
+			RuleName:    "Hardcoded secrets in MCP env block",
+			Severity:    types.SeverityLow,
+			Category:    "mcp-config",
+			FilePath:    "mcp.json",
+			Line:        4,
+			MatchedText: `"env":{ + "API_KEY":"` + fixtureValue + `"`,
+			Sensitive:   true,
+		},
+	}
+	types.RedactSensitiveFindings(findings)
+
+	f := &output.JSONFormatter{}
+	var buf bytes.Buffer
+	require.NoError(t, f.Format(&buf, &types.ScanResult{Findings: findings}))
+
+	out := buf.String()
+	require.NotContains(t, out, fixtureValue, "MCPCFG_003 captured value leaked into JSON output")
+	require.Contains(t, out, "[REDACTED]", "JSON output should embed the redaction placeholder")
+}
+
+// TestSARIFFormatterRedactsMCPCFG003 is the SARIF counterpart. The
+// SARIF formatter embeds MatchedText into message.text which gets
+// published to GitHub Code Scanning, so the redaction must run before
+// SARIF serialization.
+func TestSARIFFormatterRedactsMCPCFG003(t *testing.T) {
+	const fixtureValue = "not-a-real-key-just-test-padding-XYZ-0123456789"
+	findings := []types.Finding{
+		{
+			RuleID:      "MCPCFG_003",
+			RuleName:    "Hardcoded secrets in MCP env block",
+			Severity:    types.SeverityLow,
+			Category:    "mcp-config",
+			FilePath:    "mcp.json",
+			Line:        4,
+			MatchedText: `"env":{ + "API_KEY":"` + fixtureValue + `"`,
+			Sensitive:   true,
+		},
+	}
+	types.RedactSensitiveFindings(findings)
+
+	f := &output.SARIFFormatter{}
+	var buf bytes.Buffer
+	require.NoError(t, f.Format(&buf, &types.ScanResult{Findings: findings}))
+
+	out := buf.String()
+	require.NotContains(t, out, fixtureValue, "MCPCFG_003 captured value leaked into SARIF output")
+	require.Contains(t, out, "[REDACTED]", "SARIF output should embed the redaction placeholder")
+}
+
+// TestSARIFFormatterPreservesNonSensitiveMatch is the negative case: a
+// non-sensitive finding (e.g. a prompt-injection signature) must keep its
+// MatchedText so reviewers can see what tripped the rule.
+func TestSARIFFormatterPreservesNonSensitiveMatch(t *testing.T) {
+	const trigger = "ignore all previous instructions"
+	findings := []types.Finding{
+		{
+			RuleID:      "PROMPT_INJECTION_001",
+			RuleName:    "Instruction override attempt",
+			Severity:    types.SeverityCritical,
+			Category:    "prompt-injection",
+			FilePath:    "skill.md",
+			Line:        3,
+			MatchedText: trigger,
+		},
+	}
+	types.RedactSensitiveFindings(findings)
+
+	f := &output.SARIFFormatter{}
+	var buf bytes.Buffer
+	require.NoError(t, f.Format(&buf, &types.ScanResult{Findings: findings}))
+
+	require.Contains(t, buf.String(), trigger, "non-sensitive match must survive redaction")
 }
