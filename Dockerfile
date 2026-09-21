@@ -1,6 +1,6 @@
 # Base images pinned by multi-arch index digest for reproducible builds.
 # Bump digests together with the tag when upgrading (e.g. alpine 3.22).
-FROM golang:1.25-alpine@sha256:5caaf1cca9dc351e13deafbc3879fd4754801acba8653fa9540cea125d01a71f AS builder
+FROM golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59 AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
