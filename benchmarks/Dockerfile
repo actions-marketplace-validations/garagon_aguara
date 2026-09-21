@@ -2,7 +2,7 @@
 #
 # Build may need network to download Go modules, but the benchmark run is
 # intended to execute with --network none via `make bench-docker`.
-FROM golang:1.25-alpine@sha256:5caaf1cca9dc351e13deafbc3879fd4754801acba8653fa9540cea125d01a71f
+FROM golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59
 
 RUN apk add --no-cache git ca-certificates
 
