@@ -2,6 +2,8 @@ package incident
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/garagon/aguara/internal/intel"
 	"github.com/garagon/aguara/internal/packagecheck"
+	"github.com/garagon/aguara/internal/types"
 )
 
 // Severity levels for check findings.
@@ -21,13 +24,63 @@ const (
 	SevInfo     = "INFO"
 )
 
+// Finding kinds: the class of a package check finding. SARIF output derives
+// one rule per kind (CHECK_<KIND>) from them.
+const (
+	// KindCompromisedPackage is a package version covered by a
+	// malicious-package advisory, in a lockfile, dependency file or
+	// installed tree.
+	KindCompromisedPackage = "compromised_package"
+	// KindCachedPackage is a compromised package in a package-manager cache.
+	KindCachedPackage = "cached_package"
+	// KindCachedArtifact is a cached file whose name matches a compromised
+	// release.
+	KindCachedArtifact = "cached_artifact"
+	// KindPthExecutable is a .pth file with executable content.
+	KindPthExecutable = "pth_executable"
+	// KindPthOversized is a .pth file larger than the inspection limit.
+	KindPthOversized = "pth_oversized"
+	// KindPersistenceArtifact is a known backdoor persistence file.
+	KindPersistenceArtifact = "persistence_artifact"
+	// KindUnresolvedInclude is a requirements include that was not read.
+	KindUnresolvedInclude = "unresolved_include"
+	// KindUnreadManifest is an installed package manifest or package
+	// directory that could not be read, so its packages were not checked.
+	KindUnreadManifest = "unread_manifest"
+)
+
 // Finding represents a single issue found by the checker.
 type Finding struct {
-	Severity    string `json:"severity"`
-	Title       string `json:"title"`
-	Detail      string `json:"detail"`
-	Path        string `json:"path,omitempty"`
+	Severity string `json:"severity"`
+	// Kind is the finding class (KindCompromisedPackage, ...).
+	Kind   string `json:"kind,omitempty"`
+	Title  string `json:"title"`
+	Detail string `json:"detail"`
+	Path   string `json:"path,omitempty"`
+	// Line is the 1-based line in Path of the dependency entry that
+	// matched, for dependency files that have one (requirements files,
+	// TOML lockfiles). Omitted when the source has no meaningful line.
+	Line        int    `json:"line,omitempty"`
 	Remediation string `json:"remediation,omitempty"`
+	// AdvisoryIDs lists every advisory that matched a package finding,
+	// the same IDs the title names. Omitted for findings that are not
+	// advisory matches.
+	AdvisoryIDs []string `json:"advisory_ids,omitempty"`
+	// Ecosystem, Package and Version identify the package of a package
+	// finding (OSV ecosystem name, package name as recorded, version as
+	// recorded; Version is empty for an unpinned requirement). Omitted
+	// for findings that are not about one package.
+	Ecosystem string `json:"ecosystem,omitempty"`
+	Package   string `json:"package,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// Location renders Path, with ":line" appended when Line is known.
+func (f Finding) Location() string {
+	if f.Line > 0 && f.Path != "" {
+		return fmt.Sprintf("%s:%d", f.Path, f.Line)
+	}
+	return f.Path
 }
 
 // CredentialFile represents a credential path and its rotation guidance.
@@ -58,6 +111,48 @@ type CheckResult struct {
 	// Findings stays the flat union across every path so JSON
 	// consumers that read `findings` keep working unchanged.
 	Ecosystems []packagecheck.EcosystemResult `json:"ecosystems"`
+	// Coverage summarizes which dependency evidence was read and which
+	// dependency files were found but not evaluated. Set by the CLI
+	// after discovery; omitted when a caller does not compute it.
+	Coverage *packagecheck.Coverage `json:"coverage,omitempty"`
+	// Incomplete is set when the check could not evaluate a dependency
+	// file it found because the file exceeds a parsing budget; Errors
+	// lists those files (at most types.MaxReportedFailures, sorted by
+	// path) and FailedOperations counts them all. JSON carries it as
+	// "complete" (see MarshalJSON). The CLI sets the three fields, writes
+	// the report of an incomplete check with every other result in it,
+	// then exits 2.
+	Incomplete       bool                `json:"-"`
+	Errors           []types.ScanFailure `json:"errors"`
+	FailedOperations int                 `json:"failed_operations"`
+}
+
+// MarshalJSON writes "complete" (false for an incomplete check) and keeps
+// errors an array.
+func (r CheckResult) MarshalJSON() ([]byte, error) {
+	if r.Errors == nil {
+		r.Errors = []types.ScanFailure{}
+	}
+	type Alias CheckResult
+	return json.Marshal(struct {
+		Alias
+		Complete bool `json:"complete"`
+	}{Alias: Alias(r), Complete: !r.Incomplete})
+}
+
+// UnmarshalJSON reads what MarshalJSON writes: "complete": false sets
+// Incomplete, and a report without "complete" decodes as complete.
+func (r *CheckResult) UnmarshalJSON(data []byte) error {
+	type Alias CheckResult
+	aux := struct {
+		*Alias
+		Complete *bool `json:"complete"`
+	}{Alias: (*Alias)(r)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	r.Incomplete = aux.Complete != nil && !*aux.Complete
+	return nil
 }
 
 // IntelSummary tells the consumer (terminal output, JSON
@@ -70,7 +165,8 @@ type CheckResult struct {
 //     (an --fresh refresh ran in this invocation).
 //   - Snapshot is one of: "embedded" (binary's built-in snapshot),
 //     "local" (the on-disk cache at ~/.aguara/intel), or
-//     "remote-fresh" (downloaded this invocation).
+//     "local-verified" (verified cache), "remote-fresh" (verified this
+//     invocation), or "remote-unverified" (explicit signature bypass).
 //   - Sources lists the SourceMeta.Kind values that fed the
 //     snapshot, deduplicated.
 //   - Stale is true when the snapshot is older than a freshness
@@ -118,7 +214,7 @@ type CheckOptions struct {
 type IntelOverride struct {
 	Snapshots     []intel.Snapshot
 	Mode          string // "offline" | "online"
-	SnapshotLabel string // "embedded" | "local" | "local-verified" | "remote-fresh"
+	SnapshotLabel string // "embedded" | "local" | "local-verified" | "remote-fresh" | "remote-unverified"
 	// GeneratedAt is the timestamp of the snapshot the SnapshotLabel
 	// names (e.g. the local verified cache), not the newest snapshot in
 	// the set. When a local/fetched cache is layered over the (possibly
@@ -192,13 +288,21 @@ func Check(opts CheckOptions) (*CheckResult, error) {
 		// snapshot is first in EmbeddedSnapshots(), so hits[0] picks
 		// the curated advisory when both manual and OSV cover the
 		// tuple.
+		// The title lists every matching advisory ID (a GHSA and a MAL
+		// record often describe the same release), matching the
+		// environment and lockfile checks.
 		hit := hits[0]
 		result.Findings = append(result.Findings, Finding{
 			Severity:    SevCritical,
-			Title:       fmt.Sprintf("%s %s is a known compromised package (%s)", pkg.Name, pkg.Version, hit.Record.ID),
+			Kind:        KindCompromisedPackage,
+			Title:       fmt.Sprintf("%s %s is a known compromised package (%s)", pkg.Name, pkg.Version, strings.Join(matchIDs(hits), ", ")),
 			Detail:      hit.Record.Summary,
 			Path:        pkg.Dir,
 			Remediation: fmt.Sprintf("Run 'aguara clean' to remove %s and associated malware", pkg.Name),
+			AdvisoryIDs: matchIDs(hits),
+			Ecosystem:   intel.EcosystemPyPI,
+			Package:     pkg.Name,
+			Version:     pkg.Version,
 		})
 		pypiFindings++
 	}
@@ -281,13 +385,22 @@ func discoverSitePackages() string {
 
 // readInstalledPackages reads METADATA from *.dist-info dirs.
 func readInstalledPackages(siteDir string) []InstalledPackage {
+	packages, _ := readInstalledPackagesLimit(siteDir, 0)
+	return packages
+}
+
+// readInstalledPackagesLimit is readInstalledPackages with an optional
+// cap on dist-info directories (0 = no cap). Exceeding the cap is an
+// error, not a silently partial package list.
+func readInstalledPackagesLimit(siteDir string, limit int) ([]InstalledPackage, error) {
 	var packages []InstalledPackage
 
 	entries, err := os.ReadDir(siteDir)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
+	distInfo := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -295,6 +408,10 @@ func readInstalledPackages(siteDir string) []InstalledPackage {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".dist-info") {
 			continue
+		}
+		distInfo++
+		if limit > 0 && distInfo > limit {
+			return nil, fmt.Errorf("%s has more than %d installed distributions", siteDir, limit)
 		}
 
 		metaPath := filepath.Join(siteDir, name, "METADATA")
@@ -304,19 +421,25 @@ func readInstalledPackages(siteDir string) []InstalledPackage {
 			packages = append(packages, pkg)
 		}
 	}
-	return packages
+	return packages, nil
 }
 
+// maxMetadataBytes bounds how much of a METADATA file is read. Name and
+// Version are among the first headers; the body (long descriptions)
+// follows the first blank line and is never needed.
+const maxMetadataBytes = 1 << 20
+
 // parseMetadata extracts Name and Version from a dist-info METADATA file.
+// The read is bounded and never blocks on a special file, because an
+// environment committed to a cloned project is untrusted input.
 func parseMetadata(path string) InstalledPackage {
-	f, err := os.Open(path)
+	data, _, err := packagecheck.ReadInstalledFilePrefix(path, maxMetadataBytes)
 	if err != nil {
 		return InstalledPackage{}
 	}
-	defer func() { _ = f.Close() }()
 
 	var pkg InstalledPackage
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
@@ -359,19 +482,35 @@ var knownSafePth = map[string]bool{
 	"zope-nspkg.pth":           true,
 }
 
+// maxPthBytes bounds how much of a .pth file is inspected. Legitimate
+// .pth files list a few directory paths.
+const maxPthBytes = 1 << 20
+
 // checkPthFile scans a .pth file for executable content.
 func checkPthFile(path string) []Finding {
 	if knownSafePth[filepath.Base(path)] {
 		return nil
 	}
 
-	data, err := os.ReadFile(path)
+	data, truncated, err := packagecheck.ReadInstalledFilePrefix(path, maxPthBytes)
 	if err != nil {
 		return nil
 	}
 
 	content := string(data)
 	if !pthExecRe.MatchString(content) {
+		if truncated {
+			// Only the first maxPthBytes were inspected; an oversized
+			// .pth file is itself abnormal, so say so rather than
+			// reporting the rest as clean.
+			return []Finding{{
+				Severity:    SevWarning,
+				Kind:        KindPthOversized,
+				Title:       fmt.Sprintf("%s is larger than the %d-byte inspection limit", filepath.Base(path), maxPthBytes),
+				Path:        path,
+				Remediation: "Inspect this file manually. Legitimate .pth files contain only a few directory paths.",
+			}}
+		}
 		return nil
 	}
 
@@ -384,6 +523,7 @@ func checkPthFile(path string) []Finding {
 
 	return []Finding{{
 		Severity:    SevCritical,
+		Kind:        KindPthExecutable,
 		Title:       fmt.Sprintf("%s contains executable code", filepath.Base(path)),
 		Detail:      preview,
 		Path:        path,
@@ -412,6 +552,7 @@ func checkPersistence() []Finding {
 		if _, err := os.Stat(path); err == nil {
 			findings = append(findings, Finding{
 				Severity:    SevWarning,
+				Kind:        KindPersistenceArtifact,
 				Title:       fmt.Sprintf("Persistence artifact found: %s", a.desc),
 				Path:        path,
 				Remediation: "Run 'aguara clean' to quarantine this file",
@@ -529,13 +670,19 @@ func checkCaches(opts CheckOptions) []Finding {
 					// OSV one when both are present.
 					if len(hits) > 0 && !seen[path] {
 						hit := hits[0]
+						ids := matchIDs(hits)
 						seen[path] = true
 						findings = append(findings, Finding{
 							Severity:    SevCritical,
-							Title:       fmt.Sprintf("Cached compromised package: %s %s (%s)", pkg.Name, pkg.Version, hit.Record.ID),
+							Kind:        KindCachedPackage,
+							Title:       fmt.Sprintf("Cached compromised package: %s %s (%s)", pkg.Name, pkg.Version, strings.Join(ids, ", ")),
 							Detail:      hit.Record.Summary,
 							Path:        path,
 							Remediation: "Run 'aguara clean --purge-caches' to remove cached packages",
+							AdvisoryIDs: ids,
+							Ecosystem:   intel.EcosystemPyPI,
+							Package:     pkg.Name,
+							Version:     pkg.Version,
 						})
 					}
 				}
@@ -588,9 +735,14 @@ func checkCaches(opts CheckOptions) []Finding {
 							seen[path] = true
 							findings = append(findings, Finding{
 								Severity:    SevWarning,
+								Kind:        KindCachedArtifact,
 								Title:       fmt.Sprintf("Cached compromised artifact: %s %s (%s)", entry.displayName, v, entry.id),
 								Path:        path,
 								Remediation: "Run 'aguara clean --purge-caches' to remove cached packages",
+								AdvisoryIDs: []string{entry.id},
+								Ecosystem:   intel.EcosystemPyPI,
+								Package:     entry.displayName,
+								Version:     v,
 							})
 							break
 						}

@@ -28,6 +28,8 @@ import (
 	"github.com/garagon/aguara/internal/engine/agentpolicy"
 	"github.com/garagon/aguara/internal/engine/ci"
 	"github.com/garagon/aguara/internal/engine/jsrisk"
+	"github.com/garagon/aguara/internal/engine/kubepolicy"
+	"github.com/garagon/aguara/internal/engine/mcpcapability"
 	"github.com/garagon/aguara/internal/engine/nlp"
 	"github.com/garagon/aguara/internal/engine/npmpolicy"
 	"github.com/garagon/aguara/internal/engine/pkgmeta"
@@ -40,6 +42,7 @@ import (
 	"github.com/garagon/aguara/internal/engine/skillpolicy"
 	"github.com/garagon/aguara/internal/engine/toxicflow"
 	"github.com/garagon/aguara/internal/rulemeta"
+	"github.com/garagon/aguara/internal/rules"
 	"github.com/garagon/aguara/internal/scanner"
 	"github.com/garagon/aguara/internal/types"
 )
@@ -51,8 +54,14 @@ import (
 // after the caller-registered pattern matcher and before the optional
 // rug-pull analyzer.
 func DefaultAnalyzers() []scanner.Analyzer {
+	return defaultAnalyzers(toxicflow.New())
+}
+
+func defaultAnalyzers(flow *toxicflow.Analyzer) []scanner.Analyzer {
 	return []scanner.Analyzer{
 		ci.New(),
+		mcpcapability.New(),
+		kubepolicy.New(),
 		pkgmeta.New(),
 		jsrisk.New(),
 		pyrisk.New(),
@@ -63,21 +72,32 @@ func DefaultAnalyzers() []scanner.Analyzer {
 		skillpolicy.New(),
 		scriptrisk.New(),
 		nlp.NewInjectionAnalyzer(),
-		toxicflow.New(),
+		flow,
 	}
 }
 
 // RegisterDefaults registers the default analyzer set plus the
 // cross-file correlation accumulator on s. Callers register the pattern
 // matcher before this and the optional rug-pull analyzer after it.
-func RegisterDefaults(s *scanner.Scanner) {
-	for _, a := range DefaultAnalyzers() {
+func RegisterDefaults(s *scanner.Scanner, overrides ...map[string]rules.RuleOverride) {
+	flows := toxicflow.NewCrossFileAnalyzer()
+	for _, a := range defaultAnalyzers(flows.FileAnalyzer()) {
+		if analyzer, ok := a.(interface{ SetRuleFilter(func(string) bool) }); ok {
+			analyzer.SetRuleFilter(s.IsRuleDisabled)
+		}
+		if a.Name() == rulemeta.AnalyzerMCPCapability && s.IsRuleDisabled(mcpcapability.RuleCapabilityEscalation) {
+			continue
+		}
+		// MCP_009 migrated from a pattern rule and applies its override
+		// inside the analyzer. Other analyzers' overrides are applied to
+		// their findings by the scanner (SetSeverityOverrides and the
+		// disabled-rule filter); the result for MCP_009 is the same.
+		if a.Name() == rulemeta.AnalyzerMCPCapability && len(overrides) > 0 && overrides[0] != nil {
+			a = mcpcapability.NewWithOverride(overrides[0][mcpcapability.RuleCapabilityEscalation])
+		}
 		s.RegisterAnalyzer(a)
 	}
-	s.SetCrossFileAccumulator(crossFileGroup{
-		toxicflow.NewCrossFileAnalyzer(),
-		skillchain.New(),
-	})
+	s.SetCrossFileAccumulator(crossFileGroup{Analyzer: skillchain.New(), flows: flows})
 }
 
 // RuleMetadata returns the catalog entries for every analyzer-emitted
@@ -87,6 +107,8 @@ func RegisterDefaults(s *scanner.Scanner) {
 func RuleMetadata() []rulemeta.Rule {
 	var out []rulemeta.Rule
 	out = append(out, ci.RuleMetadata()...)
+	out = append(out, mcpcapability.RuleMetadata()...)
+	out = append(out, kubepolicy.RuleMetadata()...)
 	out = append(out, pkgmeta.RuleMetadata()...)
 	out = append(out, jsrisk.RuleMetadata()...)
 	out = append(out, pyrisk.RuleMetadata()...)
@@ -103,18 +125,41 @@ func RuleMetadata() []rulemeta.Rule {
 	return out
 }
 
-type crossFileGroup []scanner.CrossFileAccumulator
+// Only skill-chain needs the scanner's content and finding callbacks.
+// Toxic flow has already collected each file's capabilities in Analyze.
+type crossFileGroup struct {
+	*skillchain.Analyzer
+	flows *toxicflow.CrossFileAnalyzer
+}
 
-func (g crossFileGroup) Accumulate(relPath string, content string) {
-	for _, analyzer := range g {
-		analyzer.Accumulate(relPath, content)
-	}
+var (
+	_ scanner.CrossFileSourceAccumulator = crossFileGroup{}
+	_ scanner.CrossFileFindingObserver   = crossFileGroup{}
+	_ scanner.CrossFileReporter          = crossFileGroup{}
+)
+
+func (g crossFileGroup) Reset() {
+	g.flows.Reset()
+	g.Analyzer.Reset()
 }
 
 func (g crossFileGroup) Finalize() []types.Finding {
-	var findings []types.Finding
-	for _, analyzer := range g {
-		findings = append(findings, analyzer.Finalize()...)
+	return append(g.flows.Finalize(), g.Analyzer.Finalize()...)
+}
+
+// FinalizeWithCoverage reports input scopes before finding suppression.
+// A disabled rule still follows the usual post-processing path.
+func (g crossFileGroup) FinalizeWithCoverage(disabled, present func(string) bool, locateHelpers bool) ([]types.Finding, types.CrossFileCoverage) {
+	flows := g.flows.Finalize()
+	helpers, coverage := g.Analyzer.FinalizeWithCoverage(disabled, present, locateHelpers)
+	if g.flows.Enabled(disabled) {
+		coverage.FlowDirectories, coverage.SkippedFlowDirectories = g.flows.DirectoryCounts()
+		if coverage.Status == "disabled" {
+			coverage.Status = "no_scope"
+		}
 	}
-	return findings
+	if coverage.FlowDirectories > 0 || coverage.SkillHelpers > 0 {
+		coverage.Status = "evaluated"
+	}
+	return append(flows, helpers...), coverage
 }

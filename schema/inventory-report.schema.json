@@ -1,0 +1,818 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/garagon/aguara/main/schema/inventory-report.schema.json",
+  "title": "Aguara agent inventory report",
+  "description": "MCP settings, tool or instruction captures, or a summary of an explicit call export. None establishes effective permission. Ignore unknown fields and values in this 1.x contract.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool",
+    "scope",
+    "partial",
+    "sources"
+  ],
+  "dependencies": {
+    "instructions": {
+      "properties":{"scope":{"enum":["capture"]},"sources":{"maxItems":0}},
+      "not":{"anyOf":[{"required":["advertised"]},{"required":["observed"]},{"required":["approval_diff"]},{"required":["partial_approval_diff"]}]}
+    },
+    "observed": {
+      "properties":{"scope":{"enum":["calls"]},"sources":{"maxItems":0}},
+      "not":{"anyOf":[{"required":["advertised"]},{"required":["approval_diff"]},{"required":["partial_approval_diff"]}]}
+    },
+    "approval_diff": {"properties":{"partial":{"enum":[false]}}},
+    "partial_approval_diff": {"properties":{"partial":{"enum":[true]}, "scope":{"enum":["project","user"]}}}
+  },
+  "properties": {
+    "schema_version": {
+      "description": "Report contract version, major.minor. Additive changes bump the minor version; removals, renames and type changes bump the major version.",
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$"
+    },
+    "tool": {
+      "$ref": "#/definitions/toolInfo"
+    },
+    "scope": {
+      "type": "string",
+      "description": "user, project, docker-profile, capture or calls"
+    },
+    "partial": {
+      "type": "boolean",
+      "description": "A supported source could not be fully interpreted. Review issues before relying on the inventory."
+    },
+    "baseline_issues": {
+      "type": "object",
+      "description": "Earlier settings that could not be read, keyed by relative path. These files were not compared.",
+      "additionalProperties": {"$ref":"#/definitions/names"}
+    },
+    "comparison_issues": {
+      "type":"object",
+      "description":"Comparison limits reached by relative path. All changes in these files were discarded.",
+      "additionalProperties":{"$ref":"#/definitions/names"}
+    },
+    "approval_diff": {
+      "$ref":"#/definitions/settingsChanges"
+    },
+    "partial_approval_diff": {
+      "description":"Only when at least one file was compared in full and at least one was skipped. All change lists and baseline_files are limited to compared_files.",
+      "allOf":[{"$ref":"#/definitions/settingsChanges"}],
+      "type":"object",
+      "required":["compared_files","skipped_files"],
+      "properties":{
+        "compared_files":{"$ref":"#/definitions/fileList"},
+        "skipped_files":{"$ref":"#/definitions/fileList"}
+      }
+    },
+    "advertised": {
+      "$ref":"#/definitions/advertised"
+    },
+    "instructions": {
+      "$ref":"#/definitions/instructions"
+    },
+    "observed": {
+      "$ref":"#/definitions/observed"
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/source"
+      }
+    }
+  },
+  "definitions": {
+    "instructions": {
+      "type":"object",
+      "description":"One offline MCP capture. A listing, lookup or read does not establish activation. Only listed entries are compared, including captured instructions where available.",
+      "required":["client","scope","server","access_profile","captured_at","kind","pages"],
+      "not":{"anyOf":[
+        {"required":["diff"],"properties":{"kind":{"enum":["prompts"]},"diff":{"required":["skill_bodies_uncompared"]}}},
+        {"required":["diff"],"properties":{"kind":{"enum":["skills"]},"diff":{"$ref":"#/definitions/hasPromptDiff"}}}
+      ]},
+      "properties":{
+        "client":{"type":"string"},
+        "scope":{"type":"string"},
+        "server":{"type":"string"},
+        "access_profile":{"type":"string"},
+        "captured_at":{"type":"string","format":"date-time"},
+        "transport":{"type":"string"},
+        "protocol_version":{"type":"string"},
+        "kind":{"enum":["prompts","skills"]},
+        "capabilities":{"$ref":"#/definitions/serverCapabilities"},
+        "extensions":{"$ref":"#/definitions/serverExtensions"},
+        "pages":{"type":"integer","minimum":0},
+        "page_cache":{"$ref":"#/definitions/pageCache"},
+        "prompts":{
+          "type":"array",
+          "items":{
+            "type":"object","required":["name","arguments","required"],
+            "properties":{
+              "name":{"type":"string"},
+              "arguments":{"type":"integer","minimum":0},
+              "required":{"type":"integer","minimum":0}
+            }
+          }
+        },
+        "received_prompts":{"$ref":"#/definitions/names"},
+        "skills":{
+          "type":"array",
+          "items":{
+            "type":"object","required":["name","listed","dynamic","verified_files","entry_status"],
+            "not":{"required":["scan","bundle"]},
+            "properties":{
+              "name":{"type":"string"},
+              "listed":{"type":"boolean"},
+              "dynamic":{"type":"boolean"},
+              "declared_files":{"type":"integer","minimum":1},
+              "verified_files":{"type":"integer","minimum":0},
+              "entry_status":{"enum":["not_read","unverified","verified","frontmatter_only"],"description":"Only for SKILL.md. Verified means consistent with the supplied metadata and file digest, not trusted."},
+              "scan":{"$ref":"#/definitions/skillScan"},
+              "bundle":{"$ref":"#/definitions/skillBundle"}
+            }
+          }
+        },
+        "issues":{"$ref":"#/definitions/names"},
+        "diff":{"allOf":[{"$ref":"#/definitions/catalogDiff"}],"not":{"anyOf":[{"required":["tool_visibility_changes"]},{"required":["app_content_uncompared"]}]}}
+      }
+    },
+    "skillScan": {
+      "type":"object",
+      "description":"Optional analysis of a captured SKILL.md, independent of integrity or activation. Only scanned with no findings means a complete scan reported nothing.",
+      "required":["status"],
+      "properties":{
+        "status":{"enum":["scanned","not_read","incomplete_capture","limit","incomplete"]},
+        "findings":{
+          "type":"array","maxItems":128,
+          "items":{
+            "type":"object","required":["rule_id","severity","line"],
+            "properties":{
+              "rule_id":{"type":"string","minLength":1,"maxLength":128},
+              "severity":{"type":"integer","minimum":0,"maximum":4},
+              "line":{"type":"integer","minimum":1}
+            }
+          }
+        }
+      }
+    },
+    "skillBundle": {
+      "type":"object",
+      "description":"Analysis of one supplied static manifest. Only scanned covers every supplied file with no unresolved local helpers. No findings does not establish safety.",
+      "required":["status","files_scanned","skill_helpers","unresolved_skill_helpers"],
+      "properties":{
+        "status":{"enum":["scanned","dynamic","missing_reads","ambiguous","incomplete_capture","limit","incomplete"]},
+        "files_scanned":{"type":"integer","minimum":0,"maximum":40},
+        "skill_helpers":{"type":"integer","minimum":0},
+        "unresolved_skill_helpers":{"type":"integer","minimum":0},
+        "findings":{
+          "type":"array","maxItems":128,
+          "items":{
+            "type":"object","required":["file","line","rule_id","severity","decision_impact"],
+            "properties":{
+              "file":{"$ref":"#/definitions/bundleFile"},
+              "line":{"type":"integer","minimum":1},
+              "rule_id":{"type":"string","minLength":1,"maxLength":128},
+              "severity":{"type":"integer","minimum":0,"maximum":4},
+              "decision_impact":{"enum":["review","context"]},
+              "skill_action":{
+                "type":"object","required":["action","reason_code","target_source","instruction","effect"],
+                "properties":{
+                  "action":{"type":"string","minLength":1,"maxLength":128},
+                  "reason_code":{"type":"string","minLength":1,"maxLength":128},
+                  "target_source":{"type":"string","minLength":1,"maxLength":128},
+                  "instruction":{"$ref":"#/definitions/bundleLocation"},
+                  "effect":{"$ref":"#/definitions/bundleLocation"},
+                  "condition":{"$ref":"#/definitions/bundleLocation"},
+                  "launch_line":{"type":"integer","minimum":1}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "bundleFile":{
+      "description":"1 is the manifest's root SKILL.md; 2 onwards are its other resources in ascending byte order of the exact URI.",
+      "type":"integer","minimum":1,"maximum":40
+    },
+    "bundleLocation":{
+      "type":"object","required":["file","line"],
+      "properties":{"file":{"$ref":"#/definitions/bundleFile"},"line":{"type":"integer","minimum":1}}
+    },
+    "observed": {
+      "type":"object",
+      "description":"One exporter-defined observation window. Requests, not unique tasks or successful external actions. Incomplete or ambiguous evidence withholds the catalog comparison.",
+      "required":["client","scope","server","access_profile","transport","started_at","ended_at","requests","tools","excluded_events"],
+      "properties":{
+        "client":{"type":"string"},
+        "scope":{"type":"string"},
+        "server":{"type":"string"},
+        "access_profile":{"type":"string"},
+        "transport":{"type":"string"},
+        "protocol_version":{"type":"string"},
+        "started_at":{"type":"string","format":"date-time"},
+        "ended_at":{"type":"string","format":"date-time"},
+        "requests":{"type":"integer","minimum":0},
+        "tools":{"type":"array","items":{"$ref":"#/definitions/toolCalls"}},
+        "excluded_events":{"type":"integer","minimum":0,"description":"Unmatched, ambiguous or conflicting events. A request with no reply is retained as unanswered, not excluded."},
+        "list_changed":{"type":"boolean","description":"A list change notification appeared in this window."},
+        "catalog_withheld":{"type":"boolean","description":"A catalog was supplied but the evidence did not support a comparison."},
+        "issues":{"$ref":"#/definitions/names"},
+        "catalog":{
+          "type":"object",
+          "required":["captured_at","listed_and_requested","listed_without_request","requested_not_listed"],
+          "properties":{
+            "captured_at":{"type":"string","format":"date-time"},
+            "listed_and_requested":{"$ref":"#/definitions/names"},
+            "listed_without_request":{"$ref":"#/definitions/names"},
+            "requested_not_listed":{"$ref":"#/definitions/names"},
+            "requested_diff":{
+              "description":"Only names requested in this window, compared between the earlier and current tool lists. These are changes in listings, not proof of execution or access.",
+              "allOf":[{"$ref":"#/definitions/catalogDiff"}],
+              "not":{"anyOf":[{"required":["cache_scope_change"]},{"required":["discovery_changes"]},{"required":["discovery_uncompared"]},{"required":["skill_bodies_uncompared"]},{"$ref":"#/definitions/hasPromptDiff"}]}
+            }
+          }
+        }
+      }
+    },
+    "toolCalls":{
+      "type":"object",
+      "description":"Totals for one tool. The six mutually exclusive response categories sum to requests.",
+      "required":["name","requests","returned","tool_errors","rpc_errors","input_required","tasks_created","unanswered"],
+      "dependencies":{
+        "task_states":{"properties":{"tasks_created":{"minimum":1}}},
+        "input_retries":{"properties":{"requests":{"minimum":2},"input_required":{"minimum":1}}}
+      },
+      "properties":{
+        "name":{"type":"string"},
+        "requests":{"type":"integer","minimum":1},
+        "returned":{"type":"integer","minimum":0,"description":"Tool results without a reported error. No external effect inferred."},
+        "tool_errors":{"type":"integer","minimum":0},
+        "rpc_errors":{"type":"integer","minimum":0},
+        "input_required":{"type":"integer","minimum":0},
+        "tasks_created":{"type":"integer","minimum":0},
+        "task_states":{"$ref":"#/definitions/taskStates"},
+        "input_retries":{"$ref":"#/definitions/inputRetries"},
+        "unanswered":{"type":"integer","minimum":0}
+      }
+    },
+    "inputRetries":{
+      "type":"object","additionalProperties":false,
+      "description":"Subset of the tool's requests explicitly linked to a prior input_required reply. Counts are already included in tool totals. Each retry contributes one outcome.",
+      "required":["requests","returned","tool_errors","rpc_errors","input_required","tasks_created","unanswered"],
+      "properties":{
+        "requests":{"type":"integer","minimum":1},
+        "returned":{"type":"integer","minimum":0},
+        "tool_errors":{"type":"integer","minimum":0},
+        "rpc_errors":{"type":"integer","minimum":0},
+        "input_required":{"type":"integer","minimum":0},
+        "tasks_created":{"type":"integer","minimum":0},
+        "unanswered":{"type":"integer","minimum":0}
+      }
+    },
+    "taskStates":{
+      "type":"object","additionalProperties":false,
+      "description":"Last observed state per creation, not additional requests. Counts sum to tasks_created. Omitted when no statuses were linked to this tool.",
+      "required":["working","input_required","completed","completed_with_error","failed","cancelled","unobserved"],
+      "properties":{
+        "working":{"type":"integer","minimum":0},
+        "input_required":{"type":"integer","minimum":0},
+        "completed":{"type":"integer","minimum":0,"description":"Final result without a reported tool error, not proof of an external change."},
+        "completed_with_error":{"type":"integer","minimum":0,"description":"Final result reported a tool error."},
+        "failed":{"type":"integer","minimum":0},
+        "cancelled":{"type":"integer","minimum":0},
+        "unobserved":{"type":"integer","minimum":0,"description":"No linked status or conflicting observations."}
+      }
+    },
+    "nullableNames": {
+      "type": ["array","null"], "uniqueItems":true, "items":{"type":"string"}
+    },
+    "inherited": {
+      "type":"object", "required":["allow","deny"],
+      "properties":{
+        "enabled":{"type":"boolean"},
+        "deferred":{"type":"boolean"},
+        "allow":{"$ref":"#/definitions/nullableNames"},
+        "deny":{"$ref":"#/definitions/nullableNames"}
+      }
+    },
+    "plugin": {
+      "type":"object",
+      "properties":{
+        "enabled":{"type":"boolean"},
+        "overrides":{
+          "type":"object",
+          "additionalProperties":{
+            "type":"object","required":["allow","deny"],
+            "properties":{
+              "enabled":{"type":"boolean"},
+              "allow":{"$ref":"#/definitions/nullableNames"},
+              "deny":{"$ref":"#/definitions/nullableNames"},
+              "default_approval_mode":{"type":"string"},
+              "tool_approval_modes":{"type":"object","additionalProperties":{"type":"string"}}
+            }
+          }
+        }
+      }
+    },
+    "fileList": {"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string"}},
+    "settingsChanges": {
+      "type":"object",
+      "description":"Changes by file between two settings snapshots, not effective access or observed calls.",
+      "required":["baseline_files", "changes", "filters", "servers"],
+      "properties":{
+        "baseline_files":{"$ref":"#/definitions/names"},
+        "servers":{
+          "type":"array",
+          "description":"Changes in declared server presence (absent on one side) or disabled state, by client and settings file.",
+          "items":{
+            "type":"object",
+            "required":["client","file","server","before","after"],
+            "properties":{
+              "client":{"type":"string"},
+              "file":{"type":"string"},
+              "server":{"type":"string"},
+              "location":{"type":"string","description":"Current report's T3 Code project ordinal, not a project identifier."},
+              "before":{"type":"string"},
+              "after":{"type":"string"}
+            }
+          }
+        },
+        "server_identity_changes":{
+          "type":"array",
+          "minItems":1,
+          "description":"Changed parts of a named server target in the same file and scope. No endpoint values, credentials or fingerprints.",
+          "items":{
+            "type":"object",
+            "required":["client","file","server","changed"],
+            "additionalProperties":false,
+            "properties":{
+              "client":{"type":"string"},
+              "file":{"type":"string"},
+              "server":{"type":"string"},
+              "location":{"type":"string","description":"Current report's T3 Code project ordinal, not a project identifier."},
+              "retained_approvals":{
+                "description":"Tool names explicitly approved in both versions of this server declaration, not new grants or evidence of effective access. Omitted when none can be established.",
+                "type":"array","minItems":1,"uniqueItems":true,
+                "items":{"type":"string","pattern":"^[a-zA-Z0-9_.-]{1,128}$"}
+              },
+              "changed":{
+                "type":"array","minItems":1,"uniqueItems":true,
+                "items":{"type":"string","enum":["transport","command","entrypoint","origin","path","profile","image","source"]}
+              }
+            }
+          }
+        },
+        "changes":{
+          "type":"array",
+          "items":{
+            "type":"object",
+            "required":["client","file","before","after"],
+            "properties":{
+              "client":{"type":"string"},
+              "file":{"type":"string"},
+              "server":{"type":"string"},
+              "tool":{"type":"string","description":"Omitted for a Codex server default."},
+              "selector":{"type":"string","description":"Client-specific MCP selector, not a list of matching tools."},
+              "location":{"type":"string","description":"A Copilot location ordinal in this report or a Codex plugin key."},
+              "before":{"type":"string","description":"Earlier mode or action; unspecified if none was declared."},
+              "after":{"type":"string","description":"Current mode or action; unspecified if none was declared."}
+            }
+          }
+        },
+        "filters":{
+          "type":"array",
+          "description":"Per-server tool filters, not approvals. Null means absent; [] is explicitly empty. In a shared .mcp.json, tools is a Copilot CLI filter only.",
+          "items":{
+            "type":"object",
+            "required":["client","file","server","filter","before","after"],
+            "properties":{
+              "client":{"type":"string"},
+              "file":{"type":"string"},
+              "server":{"type":"string"},
+              "filter":{"type":"string"},
+              "before":{"type":["array","null"],"items":{"type":"string"}},
+              "after":{"type":["array","null"],"items":{"type":"string"}}
+            }
+          }
+        },
+        "selections":{
+          "type":"array",
+          "description":"Server selectors, references or scoped tool lists. Never evidence of approvals or active connections.",
+          "items":{
+            "type":"object","required":["client","file","setting","before","after"],
+            "properties":{
+              "client":{"type":"string"},
+              "file":{"type":"string"},
+              "setting":{"type":"string"},
+              "before":{"$ref":"#/definitions/nullableNames"},
+              "after":{"$ref":"#/definitions/nullableNames"}
+            }
+          }
+        },
+        "policies":{
+          "type":"array",
+          "description":"Policy changes, not grants. For disabled_servers, counts describe different sets. saved_mcp_locations and unmatched_mcp_projects count unmatched Copilot approval locations and T3 Code projects with MCP settings, respectively.",
+          "items":{
+            "type":"object","required":["client","file","setting","before","after"],
+            "properties":{
+              "client":{"type":"string"},
+              "file":{"type":"string"},
+              "setting":{"type":"string"},
+              "before":{"type":"string"},
+              "after":{"type":"string"}
+            }
+          }
+        }
+      }
+    },
+    "toolAudience": {
+      "type":"array","maxItems":2,"uniqueItems":true,
+      "items":{"type":"string","enum":["model","app"]}
+    },
+    "appPermissions": {
+      "type":"array","minItems":1,"uniqueItems":true,
+      "items":{"type":"string","enum":["camera","clipboardWrite","geolocation","microphone"]}
+    },
+    "advertised": {
+      "description": "Only present for capture scope. Labels supplied by the caller, not independently verified. No tool use inferred.",
+      "type": "object",
+      "required": ["client", "scope", "server", "access_profile", "captured_at", "pages", "tools"],
+      "properties": {
+        "client": {"type":"string"},
+        "scope": {"type":"string"},
+        "server": {"type":"string"},
+        "access_profile": {"type":"string", "description":"Non-secret label for the captured access context."},
+        "captured_at": {"type":"string","format":"date-time"},
+        "transport": {"type":"string"},
+        "protocol_version": {"type":"string"},
+        "capabilities": {"$ref":"#/definitions/names"},
+        "extensions": {"$ref":"#/definitions/names"},
+        "app_tools": {"$ref":"#/definitions/names"},
+        "tool_visibility": {
+          "type":"object","minProperties":1,
+          "description":"Explicit _meta.ui.visibility declarations by tool, including empty arrays. No host permission or use inferred.",
+          "additionalProperties":{"$ref":"#/definitions/toolAudience"}
+        },
+        "app_policies": {
+          "description":"Captured UI requests by tool, not grants. An empty object means explicit UI metadata without requested permissions or CSP entries. A missing tool has no verified policy metadata.",
+          "type":"object",
+          "additionalProperties":{
+            "type":"object",
+            "properties":{
+              "permissions":{"$ref":"#/definitions/appPermissions"},
+              "csp":{
+                "description":"Distinct declarations per CSP list. Destination values are withheld.",
+                "type":"object",
+                "properties":{
+                  "baseUriDomains":{"type":"integer","minimum":1},
+                  "connectDomains":{"type":"integer","minimum":1},
+                  "frameDomains":{"type":"integer","minimum":1},
+                  "resourceDomains":{"type":"integer","minimum":1}
+                }
+              }
+            }
+          }
+        },
+        "page_cache":{"$ref":"#/definitions/pageCache"},
+        "header_parameters": {
+          "type":"object",
+          "description":"Counts by tool for Streamable HTTP. Names are heuristics, not observed values.",
+          "additionalProperties":{"$ref":"#/definitions/headerParameters"}
+        },
+        "pages": {"type":"integer","minimum":0},
+        "tools": {"$ref":"#/definitions/names"},
+        "issues": {"$ref":"#/definitions/names"},
+        "diff": {"allOf":[{"$ref":"#/definitions/catalogDiff"}],"not":{"anyOf":[{"required":["skill_bodies_uncompared"]},{"$ref":"#/definitions/hasPromptDiff"}]}}
+      }
+    },
+    "pageCache": {
+      "type":"array",
+      "description":"Server declarations in listing order. Each page may have its own freshness hint.",
+      "items":{
+        "type":"object",
+        "required":["cache_scope","ttl_ms"],
+        "properties":{"cache_scope":{"enum":["private","public"]},"ttl_ms":{"type":"number","minimum":0}}
+      }
+    },
+    "headerParameters": {
+      "type":"object",
+      "required":["count","sensitive_names"],
+      "properties":{"count":{"type":"integer","minimum":1},"sensitive_names":{"type":"integer","minimum":0}}
+    },
+    "serverCapabilities": {
+      "type":"array","minItems":1,"uniqueItems":true,
+      "items":{"enum":["completions","logging","prompts","resources","tools"]}
+    },
+    "serverExtensions": {
+      "type":"array","minItems":1,"uniqueItems":true,
+      "items":{"enum":["skills","tasks"]}
+    },
+    "hasPromptDiff": {
+      "anyOf":[{"required":["prompt_message_changes"]},{"required":["prompt_messages_uncompared"]}]
+    },
+    "promptMessageShape": {
+      "type":"object","required":["role","content_type"],"additionalProperties":false,
+      "properties":{
+        "role":{"enum":["user","assistant"]},
+        "content_type":{"enum":["text","image","audio","resource","resource_link"]}
+      }
+    },
+    "catalogDiff": {
+      "description": "Only for a complete comparison against an earlier capture with matching labels.",
+      "type": "object",
+      "required": ["compared_to", "added", "removed", "changed"],
+      "not":{"required":["discovery_changes","discovery_uncompared"]},
+      "properties": {
+        "compared_to": {"type":"string","format":"date-time"},
+        "added": {"$ref":"#/definitions/names"},
+        "removed": {"$ref":"#/definitions/names"},
+        "changed": {
+          "type":"object","additionalProperties":{"$ref":"#/definitions/names"},
+          "description":"Changed fields per listed entry. For tools, app.content means the captured HTML changed at the same app URI. For skills, instructions means the SKILL.md body changed at the same URI. Both ignore CRLF vs LF. For prompts, messages.structure compares ordered roles and content types, never payloads."
+        },
+        "prompt_message_changes": {
+          "description":"Message counts and the first differing position (one-based) in prompts/get replies. An absent side ended at the common prefix.",
+          "type":"object","minProperties":1,
+          "additionalProperties":{
+            "type":"object","required":["before_count","after_count","first_difference"],"additionalProperties":false,
+            "anyOf":[{"required":["before"]},{"required":["after"]}],
+            "properties":{
+              "before_count":{"type":"integer","minimum":1},
+              "after_count":{"type":"integer","minimum":1},
+              "first_difference":{"type":"integer","minimum":1},
+              "before":{"$ref":"#/definitions/promptMessageShape"},
+              "after":{"$ref":"#/definitions/promptMessageShape"}
+            }
+          }
+        },
+        "prompt_messages_uncompared": {
+          "description":"Why the replies to a listed prompt could not be compared. Listing changes are still reported.",
+          "type":"object","minProperties":1,
+          "additionalProperties":{"enum":["missing_before","missing_after","ambiguous_before","ambiguous_after","different_client_capabilities","request_state"]}
+        },
+        "skill_bodies_uncompared": {
+          "description":"Listed skills with the same URI but a read in only one capture or different client capabilities on the two reads.",
+          "type":"object","minProperties":1,
+          "additionalProperties":{"enum":["missing_before","missing_after","different_client_capabilities"]}
+        },
+        "discovery_changes": {
+          "description":"Changes to recognized capabilities, extensions and instructions in server/discover. No permissions or calls inferred.",
+          "type":"object","minProperties":1,
+          "properties":{
+            "capabilities_added":{"$ref":"#/definitions/serverCapabilities"},
+            "capabilities_removed":{"$ref":"#/definitions/serverCapabilities"},
+            "extensions_added":{"$ref":"#/definitions/serverExtensions"},
+            "extensions_removed":{"$ref":"#/definitions/serverExtensions"},
+            "instructions":{
+              "description":"Change to the server's guidance, not to a listed tool, prompt or skill. Blank and omitted instructions are equivalent. No text or digest is included.",
+              "enum":["added","removed","changed"]
+            }
+          }
+        },
+        "discovery_uncompared": {
+          "description":"Why discovery could not be compared even though the lists could.",
+          "enum":["missing_discovery","different_client_capabilities"]
+        },
+        "cache_scope_change": {
+          "description":"The declared sharing scope changed for the whole list. No cache use is inferred.",
+          "type":"object","required":["before","after"],
+          "properties":{"before":{"enum":["private","public"]},"after":{"enum":["private","public"]}}
+        },
+        "header_mapping_changes": {
+          "type":"object",
+          "description":"Declared parameter-to-header changes for existing Streamable HTTP tools. Remapped means the same parameter path now names another header. Not evidence of transmission.",
+          "additionalProperties":{
+            "type":"object","minProperties":1,
+            "properties":{
+              "added":{"$ref":"#/definitions/headerParameters"},
+              "removed":{"$ref":"#/definitions/headerParameters"},
+              "remapped":{"$ref":"#/definitions/headerParameters"}
+            }
+          }
+        },
+        "tool_visibility_changes": {
+          "type":"object","minProperties":1,
+          "description":"MCP Apps audience changes on tools in both listings. Omitted visibility defaults to both model and app.",
+          "additionalProperties":{
+            "type":"object","required":["before","after"],
+            "properties":{
+              "before":{"$ref":"#/definitions/toolAudience"},
+              "after":{"$ref":"#/definitions/toolAudience"},
+              "before_default":{"enum":[true]},
+              "after_default":{"enum":[true]}
+            }
+          }
+        },
+        "app_policy_uncompared":{"$ref":"#/definitions/names"},
+        "app_content_uncompared":{
+          "type":"object","minProperties":1,
+          "description":"Why the HTML for a tool with the same app URI could not be compared. No content, URI or fingerprint is included.",
+          "additionalProperties":{"enum":["missing_before","missing_after","empty_before","empty_after","ambiguous_before","ambiguous_after","different_client_capabilities"]}
+        },
+        "app_policy_changes":{
+          "description":"Changes to declarations on the same UI resource, not to effective permissions.",
+          "type":"object",
+          "additionalProperties":{
+            "type":"object","minProperties":1,
+            "properties":{
+              "permissions_added":{"$ref":"#/definitions/appPermissions"},
+              "permissions_removed":{"$ref":"#/definitions/appPermissions"},
+              "csp_changed":{
+                "type":"array","minItems":1,"uniqueItems":true,
+                "items":{"type":"string","enum":["baseUriDomains","connectDomains","frameDomains","resourceDomains"]}
+              }
+            }
+          }
+        },
+        "equivalent_annotations": {
+          "type":"array","items":{"type":"string"},"uniqueItems":true,
+          "description":"Tools whose annotations differ only in explicit defaults, empty annotations or inapplicable hints. Other fields may still change."
+        },
+        "hint_changes": {
+          "type":"object",
+          "description":"Changed server hints by tool, not effective permissions or observed behavior.",
+          "additionalProperties":{
+            "type":"array","minItems":1,"maxItems":4,
+            "items":{
+              "type":"object","required":["hint","before","after"],
+              "properties":{
+                "hint":{"type":"string","enum":["readOnlyHint","destructiveHint","idempotentHint","openWorldHint"]},
+                "before":{"$ref":"#/definitions/hintState"},
+                "after":{"$ref":"#/definitions/hintState"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "hintState": {"type":"string","enum":["true","false","default_true","default_false","not_applicable"]},
+    "names": {"type":"array","items":{"type":"string"},"uniqueItems":true},
+    "toolInfo": {
+      "description": "The build that produced the report.",
+      "type": "object",
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "aguara"
+          ]
+        },
+        "version": {
+          "description": "Release version such as v0.29.0, or dev for an unversioned build.",
+          "type": "string"
+        },
+        "commit": {
+          "description": "Source commit, when known.",
+          "type": "string"
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "client",
+        "file",
+        "scope",
+        "servers"
+      ],
+      "properties": {
+        "client": {
+          "type": "string",
+          "description": "Source format, not an installation. shared-mcp is a .mcp.json (Claude Code or Copilot CLI); cursor denotes the .cursor formats also read by Grok."
+        },
+        "file": {
+          "type": "string",
+          "description": "Relative configuration path, profile path, or the fixed label docker-profile for an explicit export."
+        },
+        "scope": {
+          "type": "string",
+          "description": "user, project, docker-profile or a response-local ordinal for Claude (local-N), Copilot (location-N) or T3 Code (project-N)."
+        },
+        "servers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/server"
+          }
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mcp_permissions": {
+          "type": "object",
+          "description": "Client-specific MCP selectors grouped by allow, ask and deny, not effective permissions.",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "ignored_allow_globs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Claude Code MCP allow patterns skipped for lacking a literal server prefix. Not approval changes."
+        },
+        "server_overrides": {
+          "type": "object",
+          "description": "OpenCode or T3 Code enabled flags without endpoint declarations, by name. Not evidence that these servers exist.",
+          "additionalProperties": {"type":"boolean"}
+        },
+        "inherited": {
+          "type":"object","description":"Project overrides of a Kimi connection defined elsewhere.",
+          "additionalProperties":{"$ref":"#/definitions/inherited"}
+        },
+        "plugins": {
+          "type":"object","description":"Codex plugin settings. No installation or connection is implied.",
+          "additionalProperties":{"$ref":"#/definitions/plugin"}
+        },
+        "plugin_mcp_file":{"type":"string","enum":[".mcp.json","mcp.json"]},
+        "selections": {
+          "type":"object","description":"Scoped references and filters. No effective access is implied.",
+          "additionalProperties":{"$ref":"#/definitions/names"}
+        },
+        "permission_fallback": {
+          "type": "string",
+          "description": "Explicit all-action fallback for OpenCode, not a per-tool MCP approval.",
+          "enum": ["allow", "ask", "deny"]
+        },
+        "usage": {
+          "type": "string",
+          "description": "Explicit CodeRabbit policy."
+        },
+        "disabled_server_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "server": {
+      "type": "object",
+      "required": [
+        "name",
+        "state",
+        "transport",
+        "allow",
+        "deny",
+        "auto_approve"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "transport": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "description": "Explicit enabled, disabled, unspecified or unknown; not runtime state."
+        },
+        "allow": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Explicit filter only. For shared-mcp, this is the Copilot CLI tools field only. Null means absent or unreadable, not an empty list or grant."
+        },
+        "deny": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Explicit names only. Null means absent or unreadable, not an empty list or grant."
+        },
+        "deferred":{"type":"boolean","description":"Explicit Kimi deferred tool loading preference."},
+        "docker_gateway":{"type":"string","enum":["configured","profile","servers","all"]},
+        "docker_source":{"type":"string","enum":["image","registry","remote"]},
+        "default_approval_mode": {
+          "type": "string",
+          "description": "Codex default, GitLab Duo approve_all or Qwen trust_if_workspace_trusted. Not an effective grant."
+        },
+        "tool_approval_modes": {
+          "type": "object",
+          "description": "Codex tool names mapped to their explicit approval modes.",
+          "additionalProperties": { "type": "string" }
+        },
+        "auto_approve": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Explicit names only. Null means absent or unreadable, not an empty list or grant."
+        }
+      }
+    }
+  }
+}

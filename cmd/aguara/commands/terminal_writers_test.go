@@ -179,7 +179,7 @@ func TestWriteAuditTerminal(t *testing.T) {
 	require.Contains(t, out, "Verdict: PASS")
 	require.Contains(t, out, "Triage: PROCEED")
 	require.Contains(t, out, "Agent handoff: ALLOWED")
-	require.Contains(t, out, "Action plan: install=yes execute=yes trust_state=allowed")
+	require.Contains(t, out, "Actions: install=yes  execute=yes  edit=yes")
 	require.NotContains(t, out, "Next: aguara explain")
 
 	// Findings on both sides + threshold exceeded: red verdict path,
@@ -208,7 +208,8 @@ func TestWriteAuditTerminal(t *testing.T) {
 	require.Contains(t, out, "Verdict: FAIL")
 	require.Contains(t, out, "Triage: STOP")
 	require.Contains(t, out, "Agent handoff: BLOCKED")
-	require.Contains(t, out, "Action plan: install=no execute=no trust_state=blocked")
+	require.Contains(t, out, "Actions: install=no  execute=no  edit=no")
+	require.Contains(t, out, "Critical package and content findings")
 	require.Contains(t, out, "Next: aguara explain SUPPLY_003")
 
 	resetFlags()
@@ -281,6 +282,66 @@ func TestWriteCheckTerminal(t *testing.T) {
 	require.Contains(t, out, "ACTION REQUIRED")
 
 	resetFlags()
+}
+
+// The compromise response (remove the package, rotate every credential,
+// audit CI) is printed only when a critical finding says a compromised
+// package was found. Warnings alone, such as a requirements include that
+// was not read, get a short instruction to review the listed files.
+func TestWriteCheckTerminalActionBlockFollowsSeverity(t *testing.T) {
+	critical := incident.Finding{
+		Severity:    incident.SevCritical,
+		Title:       "evil-pkg 1.0.0 is a known compromised npm package (MAL-2026-0001)",
+		Path:        "/tmp/x/package-lock.json",
+		Remediation: "Remove evil-pkg@1.0.0 from the lockfile.",
+	}
+	warning := incident.Finding{
+		Severity:    incident.SevWarning,
+		Title:       "requirements.txt includes https://example.com/x.txt, which was not checked: it is a URL, which Aguara does not fetch",
+		Path:        "/tmp/x/requirements.txt",
+		Line:        2,
+		Remediation: "Save the included requirements inside the project and check them, or review what that URL serves before installing.",
+	}
+	for _, tc := range []struct {
+		name         string
+		findings     []incident.Finding
+		wantAction   bool
+		wantReview   bool
+		wantSummary  string
+		forbidReview bool
+	}{
+		{name: "critical only", findings: []incident.Finding{critical}, wantAction: true, wantSummary: "1 critical", forbidReview: true},
+		{name: "warnings only", findings: []incident.Finding{warning, warning}, wantReview: true, wantSummary: "2 warning"},
+		{name: "critical and warning", findings: []incident.Finding{critical, warning}, wantAction: true, wantSummary: "1 critical · 1 warning", forbidReview: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags()
+			flagNoColor = true
+			defer resetFlags()
+			res := &incident.CheckResult{Environment: "test-env", PackagesRead: 2, Findings: tc.findings}
+			fetch, restore := captureStdout(t)
+			require.NoError(t, writeCheckTerminal(res, checkPlan{}))
+			restore()
+			out := fetch()
+			require.Contains(t, out, tc.wantSummary)
+			if tc.wantAction {
+				require.Contains(t, out, "ACTION REQUIRED")
+				require.Contains(t, out, "Rotate ALL credentials")
+			} else {
+				require.NotContains(t, out, "ACTION REQUIRED")
+				require.NotContains(t, out, "Rotate ALL credentials")
+			}
+			if tc.wantReview {
+				require.Contains(t, out, "REVIEW")
+				require.Contains(t, out, "Review the files listed above")
+				// The remediation is listed once even for two warnings.
+				require.Equal(t, 1, strings.Count(out, warning.Remediation))
+			}
+			if tc.forbidReview {
+				require.NotContains(t, out, "Review the files listed above")
+			}
+		})
+	}
 }
 
 func TestWriteCleanJSONToFile(t *testing.T) {

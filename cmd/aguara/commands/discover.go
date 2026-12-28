@@ -1,13 +1,14 @@
 package commands
 
 import (
-	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/spf13/cobra"
 
 	"github.com/garagon/aguara/discover"
+	"github.com/garagon/aguara/internal/output"
 )
 
 var discoverCmd = &cobra.Command{
@@ -20,7 +21,19 @@ var discoverCmd = &cobra.Command{
 }
 
 func init() {
+	addFormatFlag(discoverCmd, "terminal", "json", "markdown")
+	addOutputFlag(discoverCmd)
 	rootCmd.AddCommand(discoverCmd)
+}
+
+// printDiscoverWarnings reports configuration entries discovery read
+// leniently or skipped, on stderr, for discover and scan --auto.
+func printDiscoverWarnings(result *discover.Result) {
+	for _, c := range result.Clients {
+		for _, w := range c.Warnings {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", output.TerminalText(w))
+		}
+	}
 }
 
 func runDiscover(cmd *cobra.Command, args []string) error {
@@ -28,17 +41,22 @@ func runDiscover(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("discovery failed: %w", err)
 	}
+	printDiscoverWarnings(result)
 
-	switch flagFormat {
-	case "json":
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(result.Redacted())
-	case "markdown", "md":
-		fmt.Print(discover.FormatMarkdown(result))
-		return nil
-	default:
-		fmt.Print(discover.FormatTree(result))
-		return nil
-	}
+	return writeReport(func(w io.Writer) error {
+		switch flagFormat {
+		case "json":
+			// The schema_version / tool header comes first, as in the
+			// other JSON reports; the rest is the redacted result.
+			return output.EncodeJSONReport(w, reportHeader(nil), result.Redacted())
+		case "markdown", "md":
+			// Client configurations live in the home directory, which
+			// a posted report writes as ~.
+			_, err := fmt.Fprint(w, newReportPaths("").text(discover.FormatMarkdown(result)))
+			return err
+		default:
+			_, err := fmt.Fprint(w, discover.FormatTree(result))
+			return err
+		}
+	})
 }

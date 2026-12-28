@@ -43,6 +43,56 @@ func TestStoreLoadNonexistent(t *testing.T) {
 	assert.Empty(t, s.Entries)
 }
 
+func TestReplaceObservationClearsWarning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s := New(path)
+	s.SetObservation("note", "h1", "w1")
+	require.NoError(t, s.Save())
+
+	s = New(path)
+	require.NoError(t, s.Load())
+	got, ok := s.Get("note")
+	require.True(t, ok)
+	require.Equal(t, "w1", got.WarningV1)
+	s.Set("note", "h2")
+	require.NoError(t, s.Save())
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "warning_v1")
+}
+
+func TestStoreRejectsInvalidHistory(t *testing.T) {
+	for _, data := range []string{`null`, `{"entries":null}`, `{"scoped_v1":null}`, `{"scoped_v2":{}}`, `{"scoped_v1":{"x":null}}`} {
+		path := filepath.Join(t.TempDir(), "state.json")
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		s := New(path)
+		require.Error(t, s.Load(), data)
+	}
+}
+
+func TestMonitorOverlappingScansKeepOtherProjects(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	seed := New(path)
+	seed.Set("a", "original")
+	require.NoError(t, seed.Save())
+	// Two library calls can load the same snapshot before either saves.
+	first, second := New(path), New(path)
+	require.NoError(t, first.Load())
+	require.NoError(t, second.Load())
+	first.Set("a", "edited")
+	first.Set("c", "new")
+	second.Set("b", "also new")
+	require.NoError(t, first.Save())
+	require.NoError(t, second.Save())
+	next := New(path)
+	require.NoError(t, next.Load())
+	for key, want := range map[string]string{"a": "edited", "b": "also new", "c": "new"} {
+		got, ok := next.Get(key)
+		assert.True(t, ok, key)
+		assert.Equal(t, want, got.Hash, key)
+	}
+}
+
 func TestStoreCreatesDirs(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sub", "deep", "state.json")

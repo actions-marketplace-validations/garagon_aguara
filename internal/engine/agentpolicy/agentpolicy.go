@@ -6,7 +6,11 @@
 // environment variables that inject code into spawned processes, a
 // bypass-oriented permission default, auto-approval of project MCP
 // servers, allow rules that pre-approve dangerous commands or secret
-// reads, and credential helpers that run repo-shipped scripts.
+// reads, and credential helpers that run repo-shipped scripts. In MCP
+// manifests it checks whether an npx server with a lookalike publisher
+// scope also requests a credential through its own environment. It also
+// checks explicit export and privilege requests in local MCP servers and
+// named agent manifests, including use of remote responses as executable actions.
 //
 // Threat model (verified against current Claude Code docs): the
 // project-level .claude/settings.json can be committed with a repo and
@@ -23,8 +27,9 @@
 // the repo-shipped threat framing applies to settings.json.)
 //
 // Design rules (same discipline as pnpm-policy):
-//   - Exact target. Only .claude/settings(.local).json. A generic
-//     settings.json elsewhere is never a target.
+//   - Exact targets. Claude settings require .claude/settings(.local).json;
+//     MCP declarations require .mcp.json, mcp.json or mcp-config.json.
+//     Agent exports require a named manifest with data and API capabilities.
 //   - Fire on the dangerous SHAPE of a value, never on the mere presence
 //     of a feature: hooks, permissions, and env are all normal and
 //     common. Absence never fires.
@@ -53,6 +58,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/garagon/aguara/internal/jsonfields"
 	"github.com/garagon/aguara/internal/rulemeta"
 	"github.com/garagon/aguara/internal/scanner"
 	"github.com/garagon/aguara/internal/types"
@@ -134,10 +140,21 @@ var credentialHelpers = []string{
 }
 
 // Analyzer implements scanner.Analyzer.
-type Analyzer struct{}
+type Analyzer struct {
+	exportDisabled, privilegeDisabled, broadAccessDisabled, remoteActionDisabled bool
+}
 
 // New constructs the agent-policy analyzer.
 func New() *Analyzer { return &Analyzer{} }
+
+// SetRuleFilter suppresses budget warnings for disabled rules.
+// Still collect sensitive spans so adjacent findings cannot expose them.
+func (a *Analyzer) SetRuleFilter(disabled func(string) bool) {
+	a.exportDisabled = disabled(RuleSensitiveExport)
+	a.remoteActionDisabled = disabled(RuleRemoteAction)
+	a.privilegeDisabled = disabled(RulePrivilegeBypass)
+	a.broadAccessDisabled = disabled(RuleBroadAccess)
+}
 
 // Name returns the analyzer identifier.
 func (a *Analyzer) Name() string { return AnalyzerName }
@@ -166,21 +183,23 @@ type hookMatcher struct {
 	Hooks []hookEntry `json:"hooks"`
 }
 
-// Analyze reads a Claude Code settings file and reports dangerous
-// posture. A non-target file, malformed JSON, or a non-object root all
-// return no findings (and never panic).
-func (a *Analyzer) Analyze(_ context.Context, target *scanner.Target) ([]types.Finding, error) {
+// Analyze evaluates Claude Code settings, MCP launches and agent manifests.
+func (a *Analyzer) Analyze(ctx context.Context, target *scanner.Target) ([]types.Finding, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !isTarget(target) {
-		return nil, nil
+		return a.checkDeclarations(ctx, target)
 	}
 
 	var top rawSettings
-	if err := json.Unmarshal(target.Content, &top); err != nil {
+	content := target.SourceContent()
+	if err := json.Unmarshal(content, &top); err != nil {
 		// Malformed or non-object root: stay silent rather than guess.
 		return nil, nil
 	}
 
-	lines := strings.Split(string(target.Content), "\n")
+	lines := strings.Split(string(content), "\n")
 	rel := target.RelPath
 	if rel == "" {
 		rel = target.Path
@@ -214,7 +233,7 @@ func (a *Analyzer) Analyze(_ context.Context, target *scanner.Target) ([]types.F
 	a.checkEnv(top.Env, emit)
 	a.checkPermissions(top.Permissions, emit)
 	a.checkMCPAutoApprove(top.EnableAllProjectMcpServers, emit)
-	a.checkCredentialHelpers(target.Content, emit)
+	a.checkCredentialHelpers(content, emit)
 
 	return findings, nil
 }
@@ -227,7 +246,7 @@ func (a *Analyzer) checkHooks(raw json.RawMessage, emit emitFunc) {
 	if len(raw) == 0 {
 		return
 	}
-	var events map[string][]hookMatcher
+	var events jsonfields.Map[[]hookMatcher]
 	if err := json.Unmarshal(raw, &events); err != nil {
 		return
 	}
@@ -254,7 +273,7 @@ func (a *Analyzer) checkEnv(raw json.RawMessage, emit emitFunc) {
 	if len(raw) == 0 {
 		return
 	}
-	var env map[string]string
+	var env jsonfields.Map[string]
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return
 	}
@@ -567,6 +586,11 @@ func locate(lines []string, anchor string) (int, string) {
 		}
 	}
 	return 1, anchor
+}
+
+// IsAgentPolicyPath matches a settings or agent manifest candidate by name.
+func IsAgentPolicyPath(name string) bool {
+	return isTarget(&scanner.Target{RelPath: name}) || agentManifest(name)
 }
 
 // isTarget matches only a Claude Code settings file under a .claude/

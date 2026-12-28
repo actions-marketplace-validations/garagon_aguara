@@ -1,5 +1,5 @@
 name: 'Aguara Security Scanner'
-description: 'Scan AI agent skills and MCP servers for security threats — prompt injection, data exfiltration, tool shadowing, and more.'
+description: 'Scan agent skills and instructions, MCP and agent settings, CI workflows and dependency manifests for security risks.'
 author: 'garagon'
 
 branding:
@@ -16,13 +16,17 @@ inputs:
     required: false
     default: 'info'
   fail-on:
-    description: 'Exit code 1 if findings at or above this severity (critical, high, medium, low)'
+    description: 'Exit code 1 if findings at or above this severity: critical, high, medium, low, info (warning is an alias of high)'
     required: false
     default: ''
   format:
-    description: 'Output format: terminal, json, sarif, markdown'
+    description: 'Output format: terminal, json, sarif, markdown. SARIF locations are relative to the repository root, so a path below the root maps to repository files.'
     required: false
     default: 'sarif'
+  sarif-category:
+    description: 'SARIF analysis category (runs[0].automationDetails.id). Set a different value for each Aguara upload in the same workflow, for example one per package directory, so code scanning keeps their alerts apart. Leave empty to keep the existing analysis. Needs Aguara v0.30.0 or later.'
+    required: false
+    default: ''
   output:
     description: 'Output file path'
     required: false
@@ -44,7 +48,7 @@ inputs:
     required: false
     default: ''
   version:
-    description: 'Aguara version to install (empty = latest). Must be a semver release tag like v0.14.4.'
+    description: 'Aguara version to install (empty = latest). Must be a semver release tag like vX.Y.Z.'
     required: false
     default: ''
   upload-sarif:
@@ -56,7 +60,7 @@ inputs:
       Advanced self-test ref. A 40-char SHA with an empty version builds that
       exact commit; a semver tag selects the install.sh revision.
       Normal consumers should leave this blank; the action automatically uses
-      its own pinned ref (e.g. v0.14.4 when you pin `uses: garagon/aguara@v0.14.4`).
+      its own pinned ref (e.g. vX.Y.Z when you pin `uses: garagon/aguara@vX.Y.Z`).
       The SHA mode exists for repository self-tests where `uses: ./` must run
       the binary from the same commit as action.yml and requires Go.
     required: false
@@ -67,7 +71,7 @@ outputs:
     description: 'Number of findings detected'
     value: ${{ steps.scan.outputs.findings-count }}
   exit-code:
-    description: 'Exit code from aguara scan'
+    description: 'Exit code from aguara scan: 0 completed with no gate tripped, 1 the fail-on threshold was reached, 2 the scan failed or an input was invalid'
     value: ${{ steps.scan.outputs.exit-code }}
 
 runs:
@@ -88,10 +92,17 @@ runs:
         #   2. `github.action_ref` (what the consumer pinned `@` to)
         #   3. a baked-in default tag
         # Anything that isn't a semver tag (vX.Y.Z) or a 40-char SHA is
-        # rejected so we never fetch install.sh from a mutable branch
+        # rejected so we never fetch install.sh from a mutable ref
         # like `main`, `v1`, or `@branch-name`.
-        DEFAULT_REF="v0.27.0"
+        DEFAULT_REF="v0.32.0"
         INSTALL_REF="${INSTALL_SCRIPT_REF:-${ACTION_REF:-$DEFAULT_REF}}"
+        # `@v1` is the alias the release workflow moves to each new release,
+        # so this file is that release's and DEFAULT_REF names it: use it
+        # without the warning below.
+        if [[ -z "$INSTALL_SCRIPT_REF" && "$ACTION_REF" == "v1" ]]; then
+          echo "garagon/aguara@v1 points at the $DEFAULT_REF release; using its install.sh"
+          INSTALL_REF="$DEFAULT_REF"
+        fi
         if [[ ! "$INSTALL_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && \
            [[ ! "$INSTALL_REF" =~ ^[0-9a-f]{40}$ ]]; then
           echo "::warning::install-script ref '$INSTALL_REF' is not a semver tag or 40-char SHA; falling back to $DEFAULT_REF"
@@ -138,6 +149,7 @@ runs:
         INPUT_RULES: ${{ inputs.rules }}
         INPUT_DISABLE_RULE: ${{ inputs.disable-rule }}
         INPUT_MAX_FILE_SIZE: ${{ inputs.max-file-size }}
+        INPUT_SARIF_CATEGORY: ${{ inputs.sarif-category }}
       run: |
         args=("scan" "$INPUT_PATH")
         args+=("--severity" "$INPUT_SEVERITY")
@@ -170,6 +182,10 @@ runs:
           args+=("--max-file-size" "$INPUT_MAX_FILE_SIZE")
         fi
 
+        if [ -n "$INPUT_SARIF_CATEGORY" ]; then
+          args+=("--sarif-category" "$INPUT_SARIF_CATEGORY")
+        fi
+
         set +e
         aguara "${args[@]}"
         scan_exit=$?
@@ -188,11 +204,34 @@ runs:
         echo "findings-count=${count}" >> "$GITHUB_OUTPUT"
         echo "exit-code=${scan_exit}" >> "$GITHUB_OUTPUT"
 
+        # Exit code 2 is a scan that could not complete (or a usage error).
+        # Its report is partial: uploading it would let Code Scanning close
+        # alerts for files that were not evaluated, so it is not uploaded.
+        if [ "$scan_exit" -eq 2 ]; then
+          incomplete=false
+          if [ -f "$INPUT_OUTPUT" ]; then
+            if [ "$INPUT_FORMAT" = "sarif" ]; then
+              jq -e '[.runs[].invocations[]?.executionSuccessful] | any(. == false)' "$INPUT_OUTPUT" >/dev/null 2>&1 && incomplete=true
+            elif [ "$INPUT_FORMAT" = "json" ]; then
+              jq -e '.complete == false' "$INPUT_OUTPUT" >/dev/null 2>&1 && incomplete=true
+            fi
+          fi
+          if [ "$incomplete" = "true" ]; then
+            not_uploaded=""
+            if [ "$INPUT_FORMAT" = "sarif" ]; then
+              not_uploaded=" and was not uploaded to Code Scanning"
+            fi
+            echo "::error::The Aguara scan is incomplete: some files or analyzers could not be evaluated. The partial report is in ${INPUT_OUTPUT}${not_uploaded}."
+          else
+            echo "::error::The Aguara scan failed (exit code 2); see the error above. No report was uploaded."
+          fi
+        fi
+
         exit "$scan_exit"
 
     - name: Upload SARIF to GitHub Code Scanning
-      if: always() && inputs.format == 'sarif' && inputs['upload-sarif'] == 'true'
-      uses: github/codeql-action/upload-sarif@v4
+      if: always() && inputs.format == 'sarif' && inputs['upload-sarif'] == 'true' && steps.scan.outputs.exit-code != '2'
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
       continue-on-error: true
       with:
         sarif_file: ${{ inputs.output }}

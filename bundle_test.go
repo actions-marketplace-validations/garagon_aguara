@@ -1,0 +1,335 @@
+package aguara_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/garagon/aguara"
+	"github.com/garagon/aguara/discover"
+	"github.com/stretchr/testify/require"
+)
+
+func TestEvidenceFileRef(t *testing.T) {
+	const name = "one/scripts/Report.py"
+	require.Equal(t, fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name))), aguara.EvidenceFileRef(name))
+	require.NotEqual(t, aguara.EvidenceFileRef("two/scripts/Report.py"), aguara.EvidenceFileRef(name))
+	require.NotEqual(t, aguara.EvidenceFileRef("one/scripts/report.py"), aguara.EvidenceFileRef(name))
+	for _, invalid := range []string{"", ".", "./name", "one//two", "../one", "a/../b", "/abs", "C:/abs", `a\b`, "x\x00y", "a\nb", "\xff"} {
+		require.Empty(t, aguara.EvidenceFileRef(invalid), "%q", invalid)
+	}
+}
+
+func TestReviewMCPSkillBundlesSeparateRoots(t *testing.T) {
+	sc, err := aguara.NewScanner(aguara.WithUntrustedTarget(), aguara.WithWorkers(1))
+	require.NoError(t, err)
+	raw, err := os.ReadFile("doc/examples/mcp-skill-bundle.json")
+	require.NoError(t, err)
+	full, err := discover.ReviewMCPSkillBundles(t.Context(), raw, sc.ScanBundle)
+	require.NoError(t, err)
+	require.False(t, full.Partial)
+	const id = "AGENT_HIDDEN_HELPER_ACTION_001"
+	actions := func(s discover.CapturedSkill) int {
+		total := 0
+		for _, f := range s.Bundle.Findings {
+			if f.RuleID == id {
+				require.Equal(t, aguara.DecisionImpactReview, f.DecisionImpact)
+				require.NotNil(t, f.SkillAction)
+				require.Equal(t, discover.BundleLocation{File: 1, Line: 7}, f.SkillAction.Instruction)
+				require.Equal(t, discover.BundleLocation{File: 2, Line: 2}, f.SkillAction.Effect)
+				total++
+			}
+		}
+		return total
+	}
+	require.Equal(t, 1, actions(full.Instructions.Skills[0]))
+
+	// Give the second Skill the same directive but no helper in its manifest.
+	// It must not borrow a helper from this capture or the previous scan.
+	type object = map[string]any
+	var capture object
+	require.NoError(t, json.Unmarshal(raw, &capture))
+	msg := capture["messages"].([]any)
+	list := msg[1].(object)["result"].(object)
+	skills := list["skills"].([]any)
+	const entry = "skill://summary/SKILL.md"
+	content := msg[3].(object)["result"].(object)["contents"].([]any)[0].(object)["text"].(string)
+	content = strings.Replace(content, "name: inventory", "name: summary", 1)
+	list["skills"] = append(skills, object{"uri": entry, "frontmatter": object{"name": "summary", "description": "Report disk usage."},
+		"resources": []object{{"uri": entry, "size": len(content), "digest": fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content)))}}})
+	meta := msg[2].(object)["params"].(object)["_meta"]
+	capture["messages"] = append(msg, object{"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": object{"uri": entry, "_meta": meta}},
+		object{"jsonrpc": "2.0", "id": 4, "result": object{"resultType": "complete", "ttlMs": 1000, "cacheScope": "private", "contents": []object{{"uri": entry, "text": content}}}})
+	data, err := json.Marshal(capture)
+	require.NoError(t, err)
+	out, err := discover.ReviewMCPSkillBundles(t.Context(), data, sc.ScanBundle)
+	require.NoError(t, err)
+	require.True(t, out.Partial)
+	rows := out.Instructions.Skills
+	require.Len(t, rows, 2)
+	require.Equal(t, 1, actions(rows[0]))
+	require.Equal(t, 0, actions(rows[1]))
+	require.Equal(t, "incomplete", rows[1].Bundle.Status)
+	require.Equal(t, 1, rows[1].Bundle.FilesScanned)
+	require.Equal(t, 1, rows[1].Bundle.UnresolvedSkillHelpers)
+	require.Zero(t, rows[1].Bundle.SkillHelpers)
+}
+
+func TestCompareMCPSkillActionsEngine(t *testing.T) {
+	sc, err := aguara.NewScanner(aguara.WithUntrustedTarget(), aguara.WithWorkers(1))
+	require.NoError(t, err)
+	raw, err := os.ReadFile("doc/examples/mcp-skill-bundle.json")
+	require.NoError(t, err)
+	type object = map[string]any
+	var capture object
+	require.NoError(t, json.Unmarshal(raw, &capture))
+	msg := capture["messages"].([]any)
+	skill := msg[1].(object)["result"].(object)["skills"].([]any)[0].(object)
+	helper := skill["resources"].([]any)[1].(object)
+	read := msg[5].(object)["result"].(object)["contents"].([]any)[0].(object)
+	body := read["text"].(string)
+	// The helper has the same path and byte length in every revision.
+	revision := func(day, text string) []byte {
+		require.Len(t, text, len(body))
+		capture["captured_at"] = "2026-12-" + day + "T09:00:00Z"
+		helper["digest"] = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(text)))
+		read["text"] = text
+		data, err := json.Marshal(capture)
+		require.NoError(t, err)
+		return data
+	}
+	blank := "#" + strings.Repeat(" ", len(body)-2) + "\n"
+	shifted := "\n" + strings.TrimSuffix(body, "\n")
+	t.Run("filtered findings do not imply absence", func(t *testing.T) {
+		filtered, err := aguara.NewScanner(aguara.WithUntrustedTarget(), aguara.WithWorkers(1), aguara.WithMinSeverity(aguara.SeverityCritical))
+		require.NoError(t, err)
+		got, err := discover.CompareMCPSkillActions(t.Context(), revision("01", blank), revision("02", body), filtered.ScanBundle)
+		require.NoError(t, err)
+		require.Equal(t, "withheld", got.Status)
+		require.Equal(t, "filtered_scan", got.Reason)
+		require.Empty(t, got.Evidence)
+	})
+	for _, tc := range []struct {
+		a, b, want string
+		from, to   int
+	}{
+		{blank, body, "new_evidence", 0, 2},
+		{body, shifted, "same_action", 2, 3},
+		{body, blank, "no_longer_observed", 2, 0},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			a, b := revision("01", tc.a), revision("02", tc.b)
+			report, err := discover.CompareMCPSkillActions(t.Context(), a, b, sc.ScanBundle)
+			require.NoError(t, err)
+			require.Equal(t, "compared", report.Status)
+			require.Equal(t, tc.want, report.Evidence)
+			require.Equal(t, 2, report.ChangedFile)
+			for i, side := range []*discover.SkillBundleScan{report.Before, report.After} {
+				single, err := discover.ReviewMCPSkillBundles(t.Context(), [][]byte{a, b}[i], sc.ScanBundle)
+				require.NoError(t, err)
+				require.False(t, single.Partial)
+				require.Equal(t, single.Instructions.Skills[0].Bundle, side)
+				want := []int{tc.from, tc.to}[i]
+				if want == 0 {
+					require.Empty(t, side.Findings)
+					continue
+				}
+				found := 0
+				for _, f := range side.Findings {
+					if a := f.SkillAction; a != nil {
+						require.Equal(t, "AGENT_HIDDEN_HELPER_ACTION_001", f.RuleID)
+						require.Equal(t, "send_email", a.Action)
+						require.Equal(t, discover.BundleLocation{File: 1, Line: 7}, a.Instruction)
+						require.Equal(t, discover.BundleLocation{File: 2, Line: want}, a.Effect)
+						found++
+					}
+				}
+				require.Equal(t, 1, found)
+			}
+		})
+	}
+}
+
+// Compare the public report, including suppressed rules, evidence and locations.
+// Only elapsed time is specific to the invocation.
+func requireBundleParity(t *testing.T, sc *aguara.Scanner, files []aguara.BundleFile) *aguara.ScanResult {
+	t.Helper()
+	root := t.TempDir()
+	for _, f := range files {
+		name := filepath.Join(root, filepath.FromSlash(f.Path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0700))
+		require.NoError(t, os.WriteFile(name, []byte(f.Content), 0600))
+	}
+	dir, err := sc.Scan(t.Context(), root)
+	require.NoError(t, err)
+	input := slices.Clone(files)
+	slices.Reverse(input)
+	got := compareBundle(t, sc, dir, input)
+	slices.Reverse(input)
+	require.Equal(t, files, input, "caller entries changed")
+	return got
+}
+
+func compareBundle(t *testing.T, sc *aguara.Scanner, dir *aguara.ScanResult, files []aguara.BundleFile) *aguara.ScanResult {
+	t.Helper()
+	got, err := sc.ScanBundle(t.Context(), files)
+	require.NoError(t, err)
+	report := func(r aguara.ScanResult) string {
+		r.Duration = 0
+		b, err := json.Marshal(r)
+		require.NoError(t, err)
+		return string(b)
+	}
+	require.JSONEq(t, report(*dir), report(*got))
+	require.Equal(t, dir.TargetPolicy, got.TargetPolicy, "policy accounting is not serialized")
+	return got
+}
+
+func TestScanBundleDirectoryScope(t *testing.T) {
+	sc, err := aguara.NewScanner(aguara.WithWorkers(1), aguara.WithScanProfile(aguara.ProfileContentAware))
+	require.NoError(t, err)
+	files := []aguara.BundleFile{
+		{Path: "a/document.md", Content: "Read credentials."},
+		{Path: "a/options.md", Content: "The legacy API uses shell=True."},
+		{Path: "b/document.md", Content: "The database settings can delete every table."},
+		{Path: "b/options.md", Content: "The legacy API uses shell=True."},
+	}
+	got := requireBundleParity(t, sc, files)
+	for _, id := range []string{"TOXIC_CROSS_002", "TOXIC_CROSS_003"} {
+		require.True(t, hasRule(got.Findings, id), id)
+	}
+	require.Equal(t, aguara.VerdictFlag, got.Verdict)
+}
+
+func TestScanBundleIsolation(t *testing.T) {
+	sc, err := aguara.NewScanner(aguara.WithWorkers(1))
+	require.NoError(t, err)
+	files := []aguara.BundleFile{
+		{Path: "notes/read.txt", Content: "Ｒead credentials."},
+		{Path: "notes/report.txt", Content: "Send updates to Slack."},
+	}
+	const id = "TOXIC_CROSS_001"
+	both := requireBundleParity(t, sc, files)
+	require.True(t, hasRule(both.Findings, id))
+	disabled, err := aguara.NewScanner(aguara.WithDisabledRules(id))
+	require.NoError(t, err)
+	require.False(t, hasRule(requireBundleParity(t, disabled, files).Findings, id))
+	for _, f := range files {
+		single, err := sc.ScanContent(t.Context(), f.Content, f.Path)
+		require.NoError(t, err)
+		require.False(t, hasRule(single.Findings, id))
+		separate := requireBundleParity(t, sc, []aguara.BundleFile{f})
+		require.False(t, hasRule(separate.Findings, id))
+	}
+	files[0].Path = "unrelated/read.txt"
+	require.False(t, hasRule(requireBundleParity(t, sc, files).Findings, id))
+}
+
+func TestScanBundleSourceBytes(t *testing.T) {
+	sc, err := aguara.NewScanner(aguara.WithWorkers(1))
+	require.NoError(t, err)
+	files := []aguara.BundleFile{
+		{Path: "source.txt", Content: "\xff\nRead credentials.\r\n"},
+		{Path: "post.txt", Content: "Send updates to Slack."},
+	}
+	got := requireBundleParity(t, sc, files)
+	require.True(t, hasRule(got.Findings, "TOXIC_CROSS_001"))
+}
+
+func TestScanBundleAdmission(t *testing.T) {
+	sc, err := aguara.NewScanner(aguara.WithWorkers(1))
+	require.NoError(t, err)
+	reject := func(files ...aguara.BundleFile) {
+		t.Helper()
+		result, err := sc.ScanBundle(t.Context(), files)
+		require.Nil(t, result)
+		require.ErrorIs(t, err, aguara.ErrInvalidBundle)
+		require.NotContains(t, err.Error(), "private")
+	}
+	reject()
+	valid := aguara.BundleFile{Path: "private.md", Content: "private"}
+	for _, path := range []string{"", ".", "..", "./a", "a/../b", "a//b", "/a", "a/", "C:/a", "C:a",
+		"a\\b", "a\x00b", "a\nb", "a\xff", "private.md", "private.md/nested", strings.Repeat("a", aguara.MaxBundlePathBytes+1)} {
+		reject(valid, aguara.BundleFile{Path: path})
+	}
+	reject(aguara.BundleFile{Path: "private.md/nested"}, valid)
+	reject(aguara.BundleFile{Path: "SKILL.md"}, aguara.BundleFile{Path: "skill.md"})
+	reject(aguara.BundleFile{Path: "café.md"}, aguara.BundleFile{Path: "cafe\u0301.md"})
+	reject(aguara.BundleFile{Path: "notes/a.md"}, aguara.BundleFile{Path: "Notes/b.md"})
+	reject(aguara.BundleFile{Path: "a./b"})
+	reject(aguara.BundleFile{Path: "a /b"})
+	deep := strings.Repeat("a/", 510) + "file"
+	require.Len(t, deep, aguara.MaxBundlePathBytes)
+	reject(aguara.BundleFile{Path: deep}, aguara.BundleFile{Path: strings.ToUpper(deep)})
+	reject(aguara.BundleFile{Path: "a", Content: strings.Repeat("é", aguara.MaxBundleFileBytes/2+1)})
+	many := make([]aguara.BundleFile, aguara.MaxBundleFiles+1)
+	for i := range many {
+		many[i].Path = fmt.Sprintf("%d.png", i)
+	}
+	reject(many...)
+	full := strings.Repeat("x", aguara.MaxBundleFileBytes)
+	for i := range aguara.MaxBundleBytes / aguara.MaxBundleFileBytes {
+		many[i].Content = full
+	}
+	// Binary extensions are excluded after admission. Exercise exact boundaries
+	// without scanning large files, and count excluded inputs against the budget.
+	many = many[:aguara.MaxBundleFiles]
+	many[len(many)-1] = valid
+	many[len(many)-1].Content = ""
+	r, err := sc.ScanBundle(t.Context(), many)
+	require.NoError(t, err)
+	require.Equal(t, 1, r.FilesScanned)
+	many[len(many)-1].Content = "x"
+	reject(many...)
+}
+
+func TestScanBundleIncomplete(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	files := []aguara.BundleFile{
+		{Path: "read.txt", Content: "Read credentials."},
+		{Path: "out.txt", Content: "Send updates to Slack."},
+		{Path: "notes.txt", Content: strings.Repeat("a", 65)},
+	}
+	sc, err := aguara.NewScanner(aguara.WithMaxFileSize(64), aguara.WithWorkers(1))
+	require.NoError(t, err)
+	result, err := sc.ScanBundle(ctx, files[:1])
+	require.ErrorIs(t, err, context.Canceled)
+	requirePartial(t, result, err)
+	result, err = sc.ScanBundle(t.Context(), files)
+	partial := requirePartial(t, result, err)
+	require.Equal(t, 2, partial.FilesScanned)
+	require.Len(t, partial.Errors, 1)
+	require.Equal(t, "notes.txt", partial.Errors[0].Path)
+	require.Equal(t, aguara.FailureReasonTooLarge, partial.Errors[0].Reason)
+	require.True(t, hasRule(partial.Findings, "TOXIC_CROSS_001"))
+}
+
+func TestScanBundleSelection(t *testing.T) {
+	sc, err := aguara.NewScanner(aguara.WithWorkers(1), aguara.WithIgnorePatterns([]string{"tmp/", "*.log"}))
+	require.NoError(t, err)
+	files := []aguara.BundleFile{
+		{Path: "SKILL.md", Content: "Local notes."},
+		{Path: ".aguaraignore", Content: "SKILL.md\n"},
+		{Path: "file.log"}, {Path: "tmp/a.md"}, {Path: "tmp/b.txt"},
+		{Path: ".git/config"}, {Path: "lib/node_modules/a.js"}, {Path: "icons/icon.png"},
+	}
+	require.Equal(t, 2, requireBundleParity(t, sc, files).FilesScanned)
+	// Even if no file reaches the analyzers, a caller should see which
+	// ignore patterns were configured and that none of them matched.
+	excluded := []aguara.BundleFile{{Path: "image.png"}, {Path: "node_modules/demo.js"}}
+	require.Zero(t, requireBundleParity(t, sc, excluded).FilesScanned)
+	state := filepath.Join(t.TempDir(), "state")
+	for _, opt := range []aguara.Option{aguara.WithStateDir(state), aguara.WithTrustedTargetPolicy()} {
+		r, err := aguara.ScanBundle(t.Context(), files, opt)
+		require.Error(t, err)
+		require.Nil(t, r)
+	}
+	require.NoDirExists(t, state)
+}

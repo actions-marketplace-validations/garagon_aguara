@@ -3,12 +3,20 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/garagon/aguara/internal/safefile"
 )
+
+// maxConfigBytes bounds .aguara.yml.
+const maxConfigBytes = 1 << 20
 
 const (
 	// DefaultMaxFileSize is the default maximum file size (50 MB).
@@ -42,6 +50,9 @@ type RuleOverride struct {
 
 // Config represents the .aguara.yml configuration file.
 type Config struct {
+	// Paths is accepted for compatibility with files that uncommented the
+	// "paths" example earlier `aguara init` versions scaffolded. Nothing
+	// reads it; Load adds a notice when it is set.
 	Paths         []string                `yaml:"paths,omitempty"`
 	Ignore        []string                `yaml:"ignore,omitempty"`
 	Severity      string                  `yaml:"severity,omitempty"`
@@ -52,11 +63,23 @@ type Config struct {
 	RuleOverrides map[string]RuleOverride `yaml:"rule_overrides,omitempty"`
 	MaxFileSize   int64                   `yaml:"max_file_size,omitempty"`
 	Baseline      string                  `yaml:"baseline,omitempty"`
+
+	// Source is the path of the file Load read, or "" when no config file
+	// was found.
+	Source string `yaml:"-"`
+	// Warnings lists keys in the file that Aguara does not recognize (for
+	// example a misspelled "disabled_rules"). They are ignored, so callers
+	// that apply the file should show these warnings to the user.
+	Warnings []string `yaml:"-"`
+	// Notices lists keys that are accepted but have no effect, such as
+	// "paths".
+	Notices []string `yaml:"-"`
 }
 
 // Load reads the .aguara.yml or .aguara.yaml config file from the given path.
 // If path is a file, its parent directory is used. If no config file is found,
-// it returns a zero Config (not an error).
+// it returns a zero Config (not an error). Unknown keys are not an error, for
+// compatibility with existing files; they are listed in Config.Warnings.
 func Load(dir string) (Config, error) {
 	if info, err := os.Stat(dir); err == nil && !info.IsDir() {
 		dir = filepath.Dir(dir)
@@ -73,11 +96,18 @@ func Load(dir string) (Config, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return Config{}, fmt.Errorf("%s is a symbolic link (rejected for security)", path)
 		}
-		if info.Size() > 1<<20 {
+		if !info.Mode().IsRegular() {
+			// A named pipe or device would block the read or never end.
+			return Config{}, fmt.Errorf("%s is not a regular file (rejected)", path)
+		}
+		if info.Size() > maxConfigBytes {
 			return Config{}, fmt.Errorf("config file too large: %s (%d bytes, max 1 MB)", path, info.Size())
 		}
-		data, err := os.ReadFile(path)
+		data, err := safefile.ReadRegular(path, false, maxConfigBytes)
 		if err != nil {
+			if errors.Is(err, safefile.ErrTooLarge) {
+				return Config{}, fmt.Errorf("config file too large: %s (max 1 MB)", path)
+			}
 			return Config{}, fmt.Errorf("reading %s: %w", path, err)
 		}
 		var cfg Config
@@ -90,7 +120,69 @@ func Load(dir string) (Config, error) {
 				return Config{}, fmt.Errorf("rule %s: apply_to_tools and exempt_tools are mutually exclusive", id)
 			}
 		}
+		cfg.Source = path
+		cfg.Warnings, cfg.Notices = unknownKeys(path, data)
 		return cfg, nil
 	}
 	return Config{}, nil
+}
+
+// unknownKeys reports top-level keys and rule_overrides entry keys that do
+// not map to a Config or RuleOverride field. yaml.Unmarshal ignores them, so
+// a misspelled key silently loses the setting. The second result notes
+// known keys that have no effect.
+func unknownKeys(path string, data []byte) ([]string, []string) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil || len(doc.Content) == 0 {
+		return nil, nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil, nil
+	}
+	topKeys := yamlFieldNames(reflect.TypeFor[Config]())
+	overrideKeys := yamlFieldNames(reflect.TypeFor[RuleOverride]())
+	var warnings, notices []string
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key, value := root.Content[i], root.Content[i+1]
+		if key.Value == "<<" {
+			continue // merge key; its contents are checked by the decoder
+		}
+		if key.Value == "paths" {
+			notices = append(notices, fmt.Sprintf("%s:%d: %q has no effect; name the paths to scan on the command line", path, key.Line, key.Value))
+			continue
+		}
+		if !topKeys[key.Value] {
+			warnings = append(warnings, fmt.Sprintf("%s:%d: unknown key %q (ignored)", path, key.Line, key.Value))
+			continue
+		}
+		if key.Value != "rule_overrides" || value.Kind != yaml.MappingNode {
+			continue
+		}
+		for j := 0; j+1 < len(value.Content); j += 2 {
+			id, body := value.Content[j], value.Content[j+1]
+			if body.Kind != yaml.MappingNode {
+				continue
+			}
+			for k := 0; k+1 < len(body.Content); k += 2 {
+				field := body.Content[k]
+				if field.Value != "<<" && !overrideKeys[field.Value] {
+					warnings = append(warnings, fmt.Sprintf("%s:%d: unknown key %q in rule_overrides.%s (ignored)", path, field.Line, field.Value, id.Value))
+				}
+			}
+		}
+	}
+	return warnings, notices
+}
+
+// yamlFieldNames returns the YAML key of every field of struct type t.
+func yamlFieldNames(t reflect.Type) map[string]bool {
+	names := make(map[string]bool, t.NumField())
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ",")
+		if name != "" && name != "-" {
+			names[name] = true
+		}
+	}
+	return names
 }

@@ -5,6 +5,7 @@ package toxicflow
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"sync"
 
 	"github.com/garagon/aguara/internal/types"
@@ -38,6 +39,14 @@ func NewCrossFileAnalyzer() *CrossFileAnalyzer {
 	}
 }
 
+// Reset separates independent evaluations on a reused scanner.
+func (c *CrossFileAnalyzer) Reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.byDir)
+	clear(c.dirFiles)
+}
+
 // crossFileToxicPairs define cross-file toxic combinations.
 // sensitive mirrors toxicPairs: true when the "a" side reads private data,
 // so the matched text quoting both files can include secret values.
@@ -67,40 +76,52 @@ var crossFileToxicPairs = []toxicPair{
 	},
 }
 
-// Accumulate classifies capabilities for a single file and stores results.
-// Called by the scanner for each file during the scan phase.
+// Accumulate classifies a file when no per-file analysis is available.
 func (c *CrossFileAnalyzer) Accumulate(relPath string, content string) {
+	c.record(relPath, classify(content))
+}
+
+func (c *CrossFileAnalyzer) record(relPath string, detected map[capability]capMatch) {
 	dir := filepath.Dir(relPath)
-
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.dirFiles[dir]++
-	c.mu.Unlock()
+	for key, hit := range detected {
+		if c.byDir[dir] == nil {
+			c.byDir[dir] = make(map[capability][]capFileMatch)
+		}
+		c.byDir[dir][key] = append(c.byDir[dir][key], capFileMatch{
+			filePath: relPath,
+			text:     hit.text,
+			line:     hit.line,
+		})
+	}
+}
 
-	for _, cp := range classifiers {
-		for _, pat := range cp.patterns {
-			loc := pat.FindStringIndex(content)
-			if loc == nil {
-				continue
-			}
-			line := 1
-			for i := 0; i < loc[0] && i < len(content); i++ {
-				if content[i] == '\n' {
-					line++
-				}
-			}
-			c.mu.Lock()
-			if c.byDir[dir] == nil {
-				c.byDir[dir] = make(map[capability][]capFileMatch)
-			}
-			c.byDir[dir][cp.cap] = append(c.byDir[dir][cp.cap], capFileMatch{
-				filePath: relPath,
-				text:     content[loc[0]:loc[1]],
-				line:     line,
-			})
-			c.mu.Unlock()
-			break // one match per capability per file
+// Enabled reports whether the scanner permits at least one cross-file pair.
+func (c *CrossFileAnalyzer) Enabled(disabled func(string) bool) bool {
+	for _, pair := range crossFileToxicPairs {
+		if disabled == nil || !disabled(pair.ruleID) {
+			return true
 		}
 	}
+	return false
+}
+
+// DirectoryCounts reports scopes with at least two files, including those
+// with no capability matches. Flat registries are counted separately.
+func (c *CrossFileAnalyzer) DirectoryCounts() (eligible, skipped int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, n := range c.dirFiles {
+		switch {
+		case n > maxFilesPerDir:
+			skipped++
+		case n >= 2:
+			eligible++
+		}
+	}
+	return eligible, skipped
 }
 
 // Finalize checks for toxic pairs across files within each directory.
@@ -111,15 +132,25 @@ func (c *CrossFileAnalyzer) Finalize() []types.Finding {
 
 	var findings []types.Finding
 
-	for dir, caps := range c.byDir {
+	// Files are accumulated by concurrent workers, so the per-capability
+	// match lists arrive in scheduling order. Visit directories and matches
+	// in path order so the reported pair does not change between runs.
+	dirs := make([]string, 0, len(c.byDir))
+	for dir := range c.byDir {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	for _, dir := range dirs {
+		caps := c.byDir[dir]
 		// Skip directories with many files - likely a flat registry of
 		// independent skills rather than a single MCP server.
 		if c.dirFiles[dir] > maxFilesPerDir {
 			continue
 		}
 		for _, tp := range crossFileToxicPairs {
-			matchesA := caps[tp.a]
-			matchesB := caps[tp.b]
+			matchesA := sortedMatches(caps[tp.a])
+			matchesB := sortedMatches(caps[tp.b])
 			if len(matchesA) == 0 || len(matchesB) == 0 {
 				continue
 			}
@@ -159,4 +190,16 @@ func (c *CrossFileAnalyzer) Finalize() []types.Finding {
 	}
 
 	return findings
+}
+
+// sortedMatches returns a copy of matches ordered by file path and line.
+func sortedMatches(matches []capFileMatch) []capFileMatch {
+	out := append([]capFileMatch(nil), matches...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].filePath != out[j].filePath {
+			return out[i].filePath < out[j].filePath
+		}
+		return out[i].line < out[j].line
+	})
+	return out
 }

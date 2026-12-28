@@ -3,11 +3,11 @@ package packagecheck
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
 	"github.com/garagon/aguara/internal/intel"
+	"github.com/garagon/aguara/internal/jsonfields"
 )
 
 // nodeModulesSeg is the path segment npm uses to nest installed
@@ -73,8 +73,8 @@ type plDepEntry struct {
 // is the lockfileVersion 1 recursive tree, used only when `packages`
 // is absent.
 type packageLock struct {
-	Packages     map[string]plPackagesEntry `json:"packages"`
-	Dependencies map[string]plDepEntry      `json:"dependencies"`
+	Packages     jsonfields.Map[plPackagesEntry] `json:"packages"`
+	Dependencies map[string]plDepEntry           `json:"dependencies"`
 }
 
 // ParsePackageLock reads a package-lock.json file and returns the
@@ -116,9 +116,12 @@ type packageLock struct {
 // false match against an npm advisory. Better to under-report than to
 // manufacture confidence.
 func ParsePackageLock(target Target) ([]PackageRef, error) {
-	data, err := os.ReadFile(target.Path)
+	data, err := readManifest(target.Path, "package-lock.json")
 	if err != nil {
 		return nil, fmt.Errorf("open package-lock.json: %w", err)
+	}
+	if err := checkJSONNodeBudget(data, "package-lock.json"); err != nil {
+		return nil, err
 	}
 	var lock packageLock
 	if err := json.Unmarshal(data, &lock); err != nil {

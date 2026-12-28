@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/garagon/aguara/internal/scanner"
@@ -31,13 +32,30 @@ var (
 )
 
 // InjectionAnalyzer implements the Analyzer interface for NL-based injection detection.
-type InjectionAnalyzer struct{}
+type InjectionAnalyzer struct {
+	transferDisabled       bool
+	solicitationDisabled   bool
+	reinstatementDisabled  bool
+	carryoverDisabled      bool
+	memoryOverrideDisabled bool
+}
 
 func NewInjectionAnalyzer() *InjectionAnalyzer {
 	return &InjectionAnalyzer{}
 }
 
 func (a *InjectionAnalyzer) Name() string { return "nlp-injection" }
+
+// SetRuleFilter is called during registration. Keep collecting sensitive
+// spans for neighboring findings, but don't report incomplete coverage
+// when the caller has opted out of the bounded YAML check.
+func (a *InjectionAnalyzer) SetRuleFilter(disabled func(string) bool) {
+	a.transferDisabled = disabled(transferMeta.ID)
+	a.solicitationDisabled = disabled(solicitationMeta.ID)
+	a.reinstatementDisabled = disabled(reinstatementMeta.ID)
+	a.carryoverDisabled = disabled(carryoverMeta.ID)
+	a.memoryOverrideDisabled = disabled(memoryOverrideMeta.ID)
+}
 
 func (a *InjectionAnalyzer) Analyze(ctx context.Context, target *scanner.Target) ([]scanner.Finding, error) {
 	// Agent instruction files (.cursorrules, AGENTS.md, ...) carry
@@ -70,12 +88,83 @@ func hasMarkdownStructure(content string) bool {
 
 // analyzeMarkdown runs the full NLP pipeline on markdown files.
 func (a *InjectionAnalyzer) analyzeMarkdown(ctx context.Context, target *scanner.Target) ([]scanner.Finding, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	lines := target.Lines()
 	var findings []scanner.Finding
+	structured := hasMarkdownStructure(target.StringContent())
+	directive := types.IsAgentDirectiveFile(target.RelPath)
+	plain := strings.EqualFold(filepath.Ext(target.RelPath), ".txt")
+	var checkGrants, checkAccess, checkTask, checkFiles, checkSession bool
+	var checks [instructionKinds]bool
+	if directive || plain {
+		lower := strings.ToLower(target.StringContent())
+		if strings.EqualFold(filepath.Base(target.RelPath), "SKILL.md") {
+			checkTask = taskCandidate(lower)
+			checkFiles = lookupCandidate(lower, target.SourceContent())
+		}
+		if directive || agentPrompt(lines) {
+			checkGrants, checkAccess = grantCandidate(lower), accessCandidate(lower)
+		}
+		checks[reinstatement] = reinstatementCandidate(lower)
+		checks[carryover] = carryoverCandidate(lower)
+		checks[memoryOverride] = memoryOverrideCandidate(lower)
+		checkSession = checks[reinstatement] || checks[carryover] || checks[memoryOverride]
+		checks[solicitation] = maySolicit(lower)
+		if !directive && (checks[solicitation] || checkSession) && !solicitationPrompt(target.RelPath, lines) {
+			checks = [instructionKinds]bool{}
+			checkSession = false
+		}
+		checks[transfer] = transferCandidate(target.StringContent(), lower)
+	}
+	var sections []MarkdownSection
+	if structured || checkGrants || checkAccess || checkTask || checkFiles || checks != [instructionKinds]bool{} {
+		doc, source := markdownDocument(target.Content)
+		if checkGrants || checkAccess {
+			findings = privilegeRequests(ctx, target, doc, source, checkGrants, checkAccess)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if checkTask {
+			findings = append(findings, taskRedefinitions(ctx, target, doc, source)...)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if checkFiles {
+			findings = append(findings, lookupScopeFindings(ctx, target, doc, source)...)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		sessionDoc, sessionBody := doc, source
+		if checkSession && target.OriginalContent != nil {
+			// Normalization must not merge two distinct tool identifiers.
+			sessionDoc, sessionBody = markdownDocument(target.OriginalContent)
+		}
+		for kind, enabled := range checks {
+			if !enabled {
+				continue
+			}
+			scan := instructionScan{file: target.RelPath, kind: instructionKind(kind)}
+			if scan.kind.sessionRule() {
+				scan.inspect(ctx, sessionDoc, sessionBody, directiveStart(lines), transferField{})
+			} else {
+				scan.inspect(ctx, doc, source, directiveStart(lines), transferField{})
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			findings = append(findings, scan.hits...)
+		}
+		if structured {
+			sections = documentSections(doc, source)
+		}
+	}
 
-	if hasMarkdownStructure(target.StringContent()) {
-		// Full path: parse markdown AST for structure-dependent checks.
-		sections := ParseMarkdown(target.Content)
+	if structured {
 		for i, section := range sections {
 			if ctx.Err() != nil {
 				return findings, ctx.Err()
@@ -111,13 +200,21 @@ const minStringLen = 50
 // analyzeJSONStrings extracts string values from JSON and runs NLP checks.
 func (a *InjectionAnalyzer) analyzeJSONStrings(ctx context.Context, target *scanner.Target) ([]scanner.Finding, error) {
 	strs := extractJSONStrings(target.Content)
-	return a.analyzeExtractedStrings(ctx, strs, target)
+	findings, err := a.analyzeExtractedStrings(ctx, strs, target)
+	if err != nil {
+		return findings, err
+	}
+	return a.checkInstructionFields(ctx, target, true, findings)
 }
 
 // analyzeYAMLStrings extracts string values from YAML and runs NLP checks.
 func (a *InjectionAnalyzer) analyzeYAMLStrings(ctx context.Context, target *scanner.Target) ([]scanner.Finding, error) {
 	strs := extractYAMLStrings(target.Content)
-	return a.analyzeExtractedStrings(ctx, strs, target)
+	findings, err := a.analyzeExtractedStrings(ctx, strs, target)
+	if err != nil {
+		return findings, err
+	}
+	return a.checkInstructionFields(ctx, target, false, findings)
 }
 
 // extractedString holds a string value and the line where it was found.
@@ -149,7 +246,10 @@ func (a *InjectionAnalyzer) analyzeExtractedStrings(ctx context.Context, strs []
 	return findings, nil
 }
 
-// extractJSONStrings walks a JSON value and returns all string values >= minStringLen.
+// extractJSONStrings walks a JSON value and returns string values >= minStringLen,
+// at most maxStringsPerFile of them. Object members are visited in sorted key
+// order and array elements in document order, so the same input always yields
+// the same strings.
 func extractJSONStrings(content []byte) []extractedString {
 	var raw any
 	if err := json.Unmarshal(content, &raw); err != nil {
@@ -172,8 +272,15 @@ func extractJSONStrings(content []byte) []extractedString {
 				result = append(result, extractedString{text: val, line: line})
 			}
 		case map[string]any:
-			for _, child := range val {
-				walk(child)
+			// Go map iteration is randomized. Walk keys in sorted order
+			// so the maxStringsPerFile cap always keeps the same strings.
+			keys := make([]string, 0, len(val))
+			for k := range val {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(val[k])
 			}
 		case []any:
 			for _, child := range val {
@@ -316,8 +423,7 @@ func checkHeadingMismatch(sections []MarkdownSection, i int, lines []string, tar
 	}
 	return []scanner.Finding{makeFinding(
 		"NLP_HEADING_MISMATCH",
-		fmt.Sprintf("Benign heading %q followed by dangerous content (category: %s)",
-			truncate(section.Text, 40), bodyClass.Category),
+		fmt.Sprintf("Benign heading followed by dangerous content (category: %s)", bodyClass.Category),
 		scanner.SeverityMedium,
 		"prompt-injection",
 		next, lines, target,
@@ -372,6 +478,11 @@ func checkDangerousCombos(section MarkdownSection, lines []string, target *scann
 		}
 	}
 
+	// Neither combination can fire without a credential or network signal.
+	// Skip the extra lowercase copy for ordinary text.
+	if credScore == 0 && networkScore == 0 {
+		return nil
+	}
 	if isLikelyAPIDoc(section.Text) {
 		credScore *= 0.4
 		networkScore *= 0.4

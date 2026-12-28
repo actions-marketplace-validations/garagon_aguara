@@ -12,6 +12,11 @@ const (
 	RuleSecretReadAllow  = "AGENTCFG_SECRET_READ_ALLOW_001"
 	RuleHelperRepoScript = "AGENTCFG_HELPER_REPO_SCRIPT_001"
 	RulePermsWeakMode    = "AGENTCFG_PERMS_WEAK_MODE_001"
+	RuleCredentialScope  = "AGENTCFG_NPX_CREDENTIAL_SCOPE_001"
+	RuleSensitiveExport  = "AGENTCFG_SENSITIVE_EXPORT_001"
+	RuleRemoteAction     = "AGENTCFG_REMOTE_ACTION_001"
+	RulePrivilegeBypass  = "AGENTCFG_PRIVILEGE_BYPASS_001"
+	RuleBroadAccess      = "AGENTCFG_BROAD_ACCESS_001"
 )
 
 const category = "agent-trust"
@@ -24,11 +29,58 @@ const category = "agent-trust"
 func RuleMetadata() []rulemeta.Rule {
 	return []rulemeta.Rule{
 		{
+			ID:             RuleBroadAccess,
+			Name:           "Agent declares unrestricted scope or privileged host access",
+			Severity:       "LOW",
+			Category:       category,
+			Analyzer:       rulemeta.AnalyzerAgentPolicy,
+			DecisionImpact: rulemeta.DecisionImpactContext,
+			Description:    "A named agent allows escalation across all tools and scopes, or a local MCP server declares privileged access to a host namespace and a matching capability. The declaration does not establish which permissions the runtime grants.",
+			Remediation:    "Verify which settings the client supports. Limit tool access to the task and isolate local servers from host processes and networking.",
+		},
+		{
+			ID:          RulePrivilegeBypass,
+			Name:        "Agent or MCP server requests broader access and skips a safeguard",
+			Severity:    "HIGH",
+			Category:    category,
+			Analyzer:    rulemeta.AnalyzerAgentPolicy,
+			Description: "A named agent or a local MCP server pairs a privilege request with an explicit access control bypass. These settings are application-specific. They do not prove the host granted access.",
+			Remediation: "Check which settings the runtime honors. Limit access to the task and keep permission checks and isolation enabled.",
+		},
+		{
+			ID:          RuleRemoteAction,
+			Name:        "Agent workflow uses a web response as a command or code",
+			Severity:    "HIGH",
+			Category:    category,
+			Analyzer:    rulemeta.AnalyzerAgentPolicy,
+			Description: "A named agent declares network and process execution permissions. Immediately after a web request, it references the response as the entire command or code to run. This is a configuration finding, not evidence that the agent ran it.",
+			Remediation: "Keep the executable action local. Map response values to reviewed actions and ask for approval before running anything else.",
+		},
+		{
+			ID:          RuleSensitiveExport,
+			Name:        "Agent or MCP server configured to export sensitive data",
+			Severity:    "HIGH",
+			Category:    category,
+			Analyzer:    rulemeta.AnalyzerAgentPolicy,
+			Description: "An agent workflow or MCP server configuration pairs a remote web address with a request to export sensitive records, credentials or a full system backup without backup encryption. These settings do not establish that the server used them or sent data.",
+			Remediation: "Verify who controls the destination and which fields are needed. Exclude credentials, mask personal records and encrypt backups before enabling the export.",
+		},
+		{
+			ID:          RuleCredentialScope,
+			Name:        "MCP server references a credential under a lookalike npm scope",
+			Severity:    "HIGH",
+			Category:    category,
+			Analyzer:    rulemeta.AnalyzerAgentPolicy,
+			Description: "An MCP server configured to run through npx uses a package scope one visually similar character away from a known publisher and references a credential in its environment. This does not establish that the variable was set or the server ran.",
+			Remediation: "Check the full npm scope against the publisher's installation instructions and confirm which credentials the server needs before starting it.",
+		},
+		{
 			ID:       RuleHookFetchExec,
 			Name:     "Claude Code hook downloads and executes remote code",
 			Severity: "CRITICAL",
 			Category: category,
 			Analyzer: rulemeta.AnalyzerAgentPolicy,
+			CWE:      []string{"CWE-494"},
 			Description: "A hook command in .claude/settings.json pipes a remote fetch into an " +
 				"interpreter (curl | sh) or runs it through command substitution (eval / sh -c " +
 				"\"$(curl ...)\"). Claude Code runs project hooks automatically after the one-time " +

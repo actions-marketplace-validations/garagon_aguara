@@ -46,17 +46,25 @@ import (
 //     examples. Analyzer rules can include hand-curated fixtures
 //     here when useful, or leave them empty.
 type Rule struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Severity       string   `json:"severity"`
-	Category       string   `json:"category"`
-	Analyzer       string   `json:"analyzer,omitempty"`
-	DecisionImpact string   `json:"decision_impact"`
-	Description    string   `json:"description,omitempty"`
-	Remediation    string   `json:"remediation,omitempty"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Severity       string `json:"severity"`
+	Category       string `json:"category"`
+	Analyzer       string `json:"analyzer,omitempty"`
+	DecisionImpact string `json:"decision_impact"`
+	Description    string `json:"description,omitempty"`
+	Remediation    string `json:"remediation,omitempty"`
+	// CWE lists "CWE-<number>" identifiers for rules with an unambiguous
+	// CWE mapping; most rules have none.
+	CWE            []string `json:"cwe,omitempty"`
 	Patterns       []string `json:"patterns,omitempty"`
 	TruePositives  []string `json:"true_positives,omitempty"`
 	FalsePositives []string `json:"false_positives,omitempty"`
+
+	// Input requirements for the engine manifest, independent of target
+	// selection and of whether a particular scan produced a finding.
+	RequiresMultipleFiles bool `json:"-"`
+	RequiresPreviousScan  bool `json:"-"`
 }
 
 const (
@@ -72,9 +80,11 @@ const (
 func DecisionImpactFor(ruleID string) string {
 	switch strings.ToUpper(strings.TrimSpace(ruleID)) {
 	case "CMDEXEC_013", // ordinary local shell-script execution
-		"EXTDL_009",  // ordinary pip package installation
-		"EXTDL_011",  // ordinary system package installation
-		"MCPCFG_004": // remote MCP endpoint is a trust boundary, not evidence of an attack
+		"EXTDL_009",                     // ordinary pip package installation
+		"EXTDL_011",                     // ordinary system package installation
+		"MCPCFG_004",                    // remote MCP endpoint is a trust boundary, not evidence of an attack
+		"K8S_IDENTITY_CAPABILITIES_001", // an explicit permission request, not demonstrated escalation
+		"AGENTCFG_BROAD_ACCESS_001":     // a declaration, not evidence of bypassing a check
 		return DecisionImpactContext
 	default:
 		return DecisionImpactReview
@@ -86,21 +96,23 @@ func DecisionImpactFor(ruleID string) string {
 // (they show up in JSON output and in --filter args), so they're
 // short, lower-case, kebab-stable.
 const (
-	AnalyzerCITrust     = "ci-trust"
-	AnalyzerPkgMeta     = "pkgmeta"
-	AnalyzerJSRisk      = "jsrisk"
-	AnalyzerNLP         = "nlp"
-	AnalyzerToxicFlow   = "toxicflow"
-	AnalyzerRugPull     = "rugpull"
-	AnalyzerPyRisk      = "pyrisk"
-	AnalyzerRSBuild     = "rsbuild"
-	AnalyzerPnpmPolicy  = "pnpm-policy"
-	AnalyzerAgentPolicy = "agent-policy"
-	AnalyzerNpmPolicy   = "npm-policy"
-	AnalyzerScriptRisk  = "script-risk"
-	AnalyzerSkillChain  = "skill-chain"
-	AnalyzerSkillPolicy = "skill-policy"
-	AnalyzerPattern     = "" // YAML-driven rules; empty so JSON omits the field
+	AnalyzerCITrust       = "ci-trust"
+	AnalyzerPkgMeta       = "pkgmeta"
+	AnalyzerJSRisk        = "jsrisk"
+	AnalyzerNLP           = "nlp"
+	AnalyzerToxicFlow     = "toxicflow"
+	AnalyzerRugPull       = "rugpull"
+	AnalyzerPyRisk        = "pyrisk"
+	AnalyzerRSBuild       = "rsbuild"
+	AnalyzerPnpmPolicy    = "pnpm-policy"
+	AnalyzerAgentPolicy   = "agent-policy"
+	AnalyzerNpmPolicy     = "npm-policy"
+	AnalyzerScriptRisk    = "script-risk"
+	AnalyzerSkillChain    = "skill-chain"
+	AnalyzerSkillPolicy   = "skill-policy"
+	AnalyzerMCPCapability = "mcp-capability"
+	AnalyzerKubePolicy    = "kube-policy"
+	AnalyzerPattern       = "" // YAML-driven rules; empty so JSON omits the field
 )
 
 // Index returns the rules keyed by ID. Analyzers use it to derive their

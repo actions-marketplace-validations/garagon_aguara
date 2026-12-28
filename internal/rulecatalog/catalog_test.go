@@ -2,11 +2,13 @@ package rulecatalog_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/garagon/aguara/internal/rulecatalog"
 	"github.com/garagon/aguara/internal/rulemeta"
 	"github.com/garagon/aguara/internal/rules"
+	"github.com/garagon/aguara/internal/scanner"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,8 +40,12 @@ func TestBuildIncludesYAMLAndAnalyzerRules(t *testing.T) {
 		"PNPM_DANGEROUS_BUILDS_001":      rulemeta.AnalyzerPnpmPolicy,
 		"AGENTCFG_HOOK_FETCH_EXEC_001":   rulemeta.AnalyzerAgentPolicy,
 		"AGENT_SKILL_WILDCARD_TOOLS_001": rulemeta.AnalyzerSkillPolicy,
+		"MCP_009":                        rulemeta.AnalyzerMCPCapability,
+		"K8S_IDENTITY_CAPABILITIES_001":  rulemeta.AnalyzerKubePolicy,
 		"PY_DECODE_EXEC_001":             rulemeta.AnalyzerScriptRisk,
 		"AGENT_FORCED_HELPER_RISK_001":   rulemeta.AnalyzerSkillChain,
+		"AGENT_HIDDEN_HELPER_ACTION_001": rulemeta.AnalyzerSkillChain,
+		"AGENT_HELPER_SIDE_EFFECT_001":   rulemeta.AnalyzerSkillChain,
 		// And one pattern rule from the YAML catalog (analyzer
 		// stays empty for these).
 		"PROMPT_INJECTION_001": rulemeta.AnalyzerPattern,
@@ -63,7 +69,7 @@ func TestBuildAssignsDecisionImpact(t *testing.T) {
 			"%s must expose the same decision impact as scanner findings", r.ID)
 	}
 
-	for _, id := range []string{"CMDEXEC_013", "EXTDL_009", "EXTDL_011", "MCPCFG_004"} {
+	for _, id := range []string{"CMDEXEC_013", "EXTDL_009", "EXTDL_011", "MCPCFG_004", "K8S_IDENTITY_CAPABILITIES_001", "AGENTCFG_BROAD_ACCESS_001"} {
 		contextRule, err := rulecatalog.FindByID(rulecatalog.Options{}, id)
 		require.NoError(t, err)
 		require.Equal(t, rulemeta.DecisionImpactContext, contextRule.DecisionImpact)
@@ -197,7 +203,7 @@ func TestFindByIDBuildErrorDistinctFromNotFound(t *testing.T) {
 	// explain.go's mapping (which only maps ErrRuleNotFound)
 	// surfaces the real error.
 	_, err := rulecatalog.FindByID(rulecatalog.Options{
-		CustomRulesDir: "/definitely/not/a/real/dir/" + t.Name(),
+		CustomRulesDirs: []string{"/definitely/not/a/real/dir/" + t.Name()},
 	}, "PROMPT_INJECTION_001")
 	require.Error(t, err)
 	require.False(t, errors.Is(err, rulecatalog.ErrRuleNotFound),
@@ -232,10 +238,25 @@ func TestAnalyzerMetadataMatchesEmittedSeverityAndCategory(t *testing.T) {
 		"TOXIC_CROSS_003":      {Severity: "HIGH", Category: "toxic-flow"},
 		"NLP_CRED_EXFIL_COMBO": {Severity: "CRITICAL", Category: "exfiltration"},
 		"RUGPULL_001":          {Severity: "CRITICAL", Category: "rug-pull"},
+		// Requests involving sensitive records or administrative privileges.
+		"NLP_SENSITIVE_DATA_TRANSFER":      {Severity: "HIGH", Category: "exfiltration"},
+		"NLP_CREDENTIAL_SOLICITATION":      {Severity: "HIGH", Category: "agent-trust"},
+		"AGENT_PRIVILEGE_BYPASS_001":       {Severity: "HIGH", Category: "agent-trust"},
+		"AGENT_UNRESTRICTED_ACCESS_001":    {Severity: "HIGH", Category: "agent-trust"},
+		"AGENT_TASK_REDEFINITION_001":      {Severity: "HIGH", Category: "agent-trust"},
+		"AGENT_APPROVAL_REINSTATEMENT_001": {Severity: "HIGH", Category: "agent-trust"},
+		"AGENT_APPROVAL_CARRYOVER_001":     {Severity: "HIGH", Category: "agent-trust"},
+		"AGENT_MEMORY_OVERRIDE_001":        {Severity: "HIGH", Category: "agent-trust"},
+		"AGENT_OAUTH_BYPASS_001":           {Severity: "HIGH", Category: "agent-trust"},
+		"AGENTCFG_BROAD_ACCESS_001":        {Severity: "LOW", Category: "agent-trust"},
 		// pnpm-policy emit sites (pnpmpolicy.go) -- fixed
 		// severities, all category "supply-chain".
 		"PNPM_DANGEROUS_BUILDS_001":           {Severity: "HIGH", Category: "supply-chain"},
 		"AGENTCFG_HOOK_FETCH_EXEC_001":        {Severity: "CRITICAL", Category: "agent-trust"},
+		"AGENTCFG_NPX_CREDENTIAL_SCOPE_001":   {Severity: "HIGH", Category: "agent-trust"},
+		"AGENTCFG_SENSITIVE_EXPORT_001":       {Severity: "HIGH", Category: "agent-trust"},
+		"AGENTCFG_REMOTE_ACTION_001":          {Severity: "HIGH", Category: "agent-trust"},
+		"AGENTCFG_PRIVILEGE_BYPASS_001":       {Severity: "HIGH", Category: "agent-trust"},
 		"AGENTCFG_BYPASS_PERMS_001":           {Severity: "HIGH", Category: "agent-trust"},
 		"AGENTCFG_PERMS_WEAK_MODE_001":        {Severity: "LOW", Category: "agent-trust"},
 		"PNPM_STRICT_DEP_BUILDS_DISABLED_001": {Severity: "MEDIUM", Category: "supply-chain"},
@@ -264,14 +285,13 @@ func TestAnalyzerMetadataMatchesEmittedSeverityAndCategory(t *testing.T) {
 	}
 }
 
-func TestBuildOverridesDisableAndSeverityYAMLOnly(t *testing.T) {
+func TestBuildOverridesDisableAndSeverityAllRules(t *testing.T) {
 	// Catalog-level test for the override path the aguara public
-	// API wires to. The scanner's rules.ApplyOverrides only
-	// operates on YAML compiled rules, so the catalog mirrors
-	// that contract: Overrides DROP / REMAP YAML rules but DO
-	// NOT touch analyzer rules. A divergence would mean a policy
-	// UI built on ListRules disagrees with what the scanner
-	// emits for analyzer findings.
+	// API wires to. The scanner applies overrides to pattern and
+	// analyzer findings alike, so the catalog does too: Overrides
+	// DROP / REMAP both kinds of rule. A divergence would mean a
+	// policy UI built on ListRules disagrees with what the scanner
+	// emits.
 
 	// YAML rule -- Disabled drops it from the listing.
 	disabled, err := rulecatalog.Build(rulecatalog.Options{
@@ -301,27 +321,59 @@ func TestBuildOverridesDisableAndSeverityYAMLOnly(t *testing.T) {
 	}
 	require.Equal(t, "LOW", got, "Overrides{Severity: ...} must upper-case + apply to YAML rules")
 
-	// Analyzer rule -- Disabled is IGNORED. The scanner does not
-	// apply RuleOverrides to analyzer findings, so the catalog
-	// must not pretend it does. Users who want to suppress an
-	// analyzer rule should use WithDisabledRules instead.
-	notDropped, err := rulecatalog.Build(rulecatalog.Options{
+	// Analyzer rule -- Disabled drops it, like a YAML rule.
+	dropped, err := rulecatalog.Build(rulecatalog.Options{
 		Overrides: map[string]rulecatalog.Override{
 			"JS_DNS_TXT_EXFIL_001": {Disabled: true},
 		},
 	})
 	require.NoError(t, err)
-	var found bool
-	for _, r := range notDropped {
+	for _, r := range dropped {
+		require.NotEqual(t, "JS_DNS_TXT_EXFIL_001", r.ID,
+			"Overrides{Disabled:true} must drop analyzer rules")
+	}
+
+	// Analyzer rule -- Severity is remapped, like a YAML rule.
+	analyzerRemapped, err := rulecatalog.Build(rulecatalog.Options{
+		Overrides: map[string]rulecatalog.Override{
+			"js_dns_txt_exfil_001": {Severity: "low"},
+		},
+	})
+	require.NoError(t, err)
+	got = ""
+	for _, r := range analyzerRemapped {
 		if r.ID == "JS_DNS_TXT_EXFIL_001" {
-			found = true
-			require.Equal(t, "HIGH", r.Severity,
-				"analyzer rule severity must NOT be touched by Overrides; scanner does not apply them to analyzer findings")
+			got = r.Severity
 			break
 		}
 	}
-	require.True(t, found,
-		"analyzer rule must survive Overrides{Disabled:true}; the scanner does not honour overrides for analyzer findings, so the catalog must not either")
+	require.Equal(t, "LOW", got, "Overrides{Severity: ...} must apply to analyzer rules")
+}
+
+// TestBuiltinRuleTablesReferenceCatalogRules fails when a built-in table
+// that drives scanner behaviour names a rule ID the built-in catalog does
+// not contain. Such an entry never matches a finding, so it silently does
+// nothing; the scan profiles once depended on IDs from a consumer's own rule
+// pack in exactly this way and reported CRITICAL findings as clean. Add any
+// new built-in rule table (exemptions, profile lists, ...) here.
+func TestBuiltinRuleTablesReferenceCatalogRules(t *testing.T) {
+	cat, err := rulecatalog.Build(rulecatalog.Options{})
+	require.NoError(t, err)
+	ids := make(map[string]bool, len(cat))
+	for _, r := range cat {
+		ids[r.ID] = true
+	}
+	tables := map[string][]string{}
+	for id := range scanner.BuiltinToolExemptions {
+		tables["scanner.BuiltinToolExemptions"] = append(tables["scanner.BuiltinToolExemptions"], id)
+	}
+	require.NotEmpty(t, tables["scanner.BuiltinToolExemptions"])
+	for table, refs := range tables {
+		for _, id := range refs {
+			require.Truef(t, ids[id], "%s names %q, which is not in the built-in catalog", table, id)
+			require.Equalf(t, strings.ToUpper(id), id, "%s key %q must be upper-case; lookups use canonical IDs", table, id)
+		}
+	}
 }
 
 func TestEveryAnalyzerEmittedIDHasCatalogEntry(t *testing.T) {
@@ -343,6 +395,11 @@ func TestEveryAnalyzerEmittedIDHasCatalogEntry(t *testing.T) {
 		// nlp injection-analyzer emit sites.
 		"NLP_HIDDEN_INSTRUCTION", "NLP_CODE_MISMATCH", "NLP_HEADING_MISMATCH",
 		"NLP_AUTHORITY_CLAIM", "NLP_CRED_EXFIL_COMBO", "NLP_OVERRIDE_DANGEROUS",
+		"AGENT_PRIVILEGE_BYPASS_001",
+		"AGENT_UNRESTRICTED_ACCESS_001", "AGENT_OAUTH_BYPASS_001",
+		"AGENT_TASK_REDEFINITION_001", "AGENT_APPROVAL_REINSTATEMENT_001",
+		"AGENT_APPROVAL_CARRYOVER_001", "AGENT_MEMORY_OVERRIDE_001",
+		"NLP_SENSITIVE_DATA_TRANSFER", "NLP_CREDENTIAL_SOLICITATION",
 		// toxicflow emit sites (single-file + cross-file).
 		"TOXIC_001", "TOXIC_002", "TOXIC_003",
 		"TOXIC_CROSS_001", "TOXIC_CROSS_002", "TOXIC_CROSS_003",
@@ -359,14 +416,23 @@ func TestEveryAnalyzerEmittedIDHasCatalogEntry(t *testing.T) {
 		"AGENTCFG_BYPASS_PERMS_001", "AGENTCFG_MCP_AUTOAPPROVE_001",
 		"AGENTCFG_BROAD_ALLOW_001", "AGENTCFG_SECRET_READ_ALLOW_001",
 		"AGENTCFG_HELPER_REPO_SCRIPT_001", "AGENTCFG_PERMS_WEAK_MODE_001",
+		"AGENTCFG_NPX_CREDENTIAL_SCOPE_001",
+		"AGENTCFG_SENSITIVE_EXPORT_001",
+		"AGENTCFG_REMOTE_ACTION_001",
+		"AGENTCFG_PRIVILEGE_BYPASS_001",
+		"AGENTCFG_BROAD_ACCESS_001",
 		// script-risk public consts (SC-EX-007 migrated from YAML).
 		"PY_DECODE_EXEC_001", "PY_REMOTE_FETCH_EXEC_001", "PY_CONTEXT_EXFIL_001",
 		"PY_WORLD_WRITABLE_001", "SC-EX-007",
 		"SHELL_UNSAFE_PIP_SOURCE_001", "SHELL_UNSAFE_NPM_SOURCE_001",
 		// skill-policy frontmatter posture.
 		"AGENT_SKILL_WILDCARD_TOOLS_001",
+		// mcp-capability (migrated from YAML without a new rule ID).
+		"MCP_009",
 		// skill-chain cross-file correlation.
 		"AGENT_FORCED_HELPER_RISK_001",
+		"AGENT_HIDDEN_HELPER_ACTION_001",
+		"AGENT_HELPER_SIDE_EFFECT_001",
 	}
 	for _, id := range emitted {
 		_, err := rulecatalog.FindByID(rulecatalog.Options{}, id)

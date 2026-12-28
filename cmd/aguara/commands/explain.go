@@ -2,15 +2,14 @@ package commands
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/garagon/aguara/internal/config"
 	"github.com/garagon/aguara/internal/output"
-	"github.com/garagon/aguara/internal/rulecatalog"
 	"github.com/garagon/aguara/internal/rulemeta"
 )
 
@@ -30,35 +29,40 @@ func init() {
 	// wrong". Same SilenceUsage pattern PR #91 applied to scan /
 	// check / audit / update.
 	explainCmd.SilenceUsage = true
+	addFormatFlag(explainCmd, "terminal", "json")
+	addOutputFlag(explainCmd)
+	addRulesFlag(explainCmd)
 	rootCmd.AddCommand(explainCmd)
 }
 
 func runExplain(cmd *cobra.Command, args []string) error {
 	ruleID := strings.ToUpper(strings.TrimSpace(args[0]))
 
-	found, err := rulecatalog.FindByID(rulecatalog.Options{
-		CustomRulesDir: flagRules,
-		Warn: func(format string, a ...any) {
-			fmt.Fprintf(cmd.ErrOrStderr(), format, a...)
-		},
-	}, ruleID)
+	// A catalog-build failure (e.g. --rules points at a missing directory
+	// or holds a rule that does not compile) surfaces its real error so
+	// the user can diagnose it, instead of being masked as "rule not
+	// found". explain does not apply --disable-rule.
+	res, err := resolveCLIRules(config.Config{}, nil, cmd.ErrOrStderr())
 	if err != nil {
-		// Distinguish a clean miss (typo in the ID) from a
-		// catalog-build failure (e.g. --rules points at a
-		// missing directory). The latter must surface its real
-		// error so the user can diagnose, not get masked as
-		// "rule not found".
-		if errors.Is(err, rulecatalog.ErrRuleNotFound) {
-			return fmt.Errorf("rule %q not found", ruleID)
-		}
 		return err
 	}
-
-	w := cmd.OutOrStdout()
-	if strings.ToLower(flagFormat) == "json" {
-		return writeExplainJSON(w, found)
+	var found *rulemeta.Rule
+	for _, r := range res.Catalog("") {
+		if strings.EqualFold(r.ID, ruleID) {
+			found = &r
+			break
+		}
 	}
-	return writeExplainTerminal(w, found)
+	if found == nil {
+		return fmt.Errorf("rule %q not found", ruleID)
+	}
+
+	return writeCommandReport(cmd, func(w io.Writer) error {
+		if strings.ToLower(flagFormat) == "json" {
+			return writeExplainJSON(w, found)
+		}
+		return writeExplainTerminal(w, found)
+	})
 }
 
 func writeExplainJSON(w io.Writer, r *rulemeta.Rule) error {
@@ -75,6 +79,9 @@ func writeExplainTerminal(w io.Writer, found *rulemeta.Rule) error {
 	fmt.Fprintf(w, "%s %s\n", st.Dim("Decision impact:"), found.DecisionImpact)
 	if found.Analyzer != "" {
 		fmt.Fprintf(w, "%s %s\n", st.Dim("Analyzer:"), found.Analyzer)
+	}
+	if len(found.CWE) > 0 {
+		fmt.Fprintf(w, "%s %s\n", st.Dim("CWE:"), strings.Join(found.CWE, ", "))
 	}
 
 	if found.Description != "" {

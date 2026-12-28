@@ -1,302 +1,339 @@
-# AGENTS.md - Aguara Reference for AI Agents
+# Aguara: Reference for Contributors and AI Agents
 
-Aguara is a static security scanner for AI agent skills and MCP server configurations. Single Go binary, fully offline, deterministic, no LLM. Think "Semgrep for AI agents."
+Aguara is an open-source, local and offline scanner for dependencies, agent
+skills and instructions, MCP and agent settings, and CI workflows. It inspects
+them before they are trusted or executed. Scans are static and deterministic: they do not
+execute inspected packages, call an LLM, or send telemetry.
 
-## Quick Start
+This file describes the source checkout, not necessarily the published release.
+Check `aguara version`, the [release history](CHANGELOG.md)
+and [unreleased changes](CHANGELOG.md#unreleased) before claiming a feature ships.
+The user guides are in [doc/](doc/).
+The installed binary's catalog is authoritative for that binary.
 
-```bash
-# Install
-go install github.com/garagon/aguara@latest
+## Choose the Entry Point
 
-# Scan a directory
-aguara scan ./skills/
-
-# Scan with CI defaults (fail on high+, no color)
-aguara scan --ci ./skills/
-
-# JSON output
-aguara scan --format json ./skills/
-
-# List all rules
-aguara list-rules
-```
-
-## Go Library API
-
-```go
-import "github.com/garagon/aguara"
-
-// Scan a file or directory
-result, err := aguara.Scan(ctx, "./skills/")
-
-// Scan inline content (no disk I/O)
-result, err := aguara.ScanContent(ctx, content, "skill.md")
-
-// List rules
-rules := aguara.ListRules()
-
-// Explain a rule
-detail, err := aguara.ExplainRule("PROMPT_INJECTION_001")
-```
-
-### Options
-
-```go
-aguara.Scan(ctx, path,
-    aguara.WithMinSeverity(aguara.SeverityMedium),
-    aguara.WithDisabledRules("EXFIL_005", "CRED_001"),
-    aguara.WithCustomRules("./custom-rules/"),
-    aguara.WithWorkers(4),
-    aguara.WithRuleOverrides(map[string]aguara.RuleOverride{
-        "PROMPT_INJECTION_001": {Severity: "medium"},
-        "EXFIL_005":           {Disabled: true},
-    }),
-)
-```
-
-### Types
-
-```go
-type ScanResult struct {
-    Findings     []Finding
-    FilesScanned int
-    RulesLoaded  int
-    DurationMs   int64    // in JSON output
-}
-
-type Finding struct {
-    RuleID      string        // "PROMPT_INJECTION_001"
-    RuleName    string        // "Instruction override attempt"
-    Severity    Severity      // 0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
-    Category    string        // "prompt-injection"
-    Description string        // rule description
-    FilePath    string        // "skills/evil.md"
-    Line        int           // 1-indexed
-    Column      int
-    MatchedText string        // text that triggered the rule
-    Context     []ContextLine // surrounding lines
-    Score       float64       // 0-100 risk score
-    Analyzer    string        // "pattern", "nlp-injection", "toxicflow", "rugpull"
-    InCodeBlock bool          // true if match is inside a fenced code block
-}
-
-type Severity int // SeverityInfo=0, SeverityLow=1, SeverityMedium=2, SeverityHigh=3, SeverityCritical=4
-```
-
-## CLI Commands
-
-### `aguara scan <path>`
-
-Scan a file or directory.
-
-| Flag | Default | Description |
-|---|---|---|
-| `--severity` | `info` | Minimum severity: critical, high, medium, low, info |
-| `--format` | `terminal` | Output: terminal, json, sarif, markdown |
-| `-o, --output` | stdout | Output file path |
-| `--fail-on` | (none) | Exit 1 if findings at or above this severity |
-| `--ci` | false | CI mode: `--fail-on high --no-color` |
-| `-v, --verbose` | false | Show rule descriptions for critical/high findings |
-| `--changed` | false | Only scan git-changed files |
-| `--monitor` | false | Enable rug-pull detection (track file changes) |
-| `--state-path` | `~/.aguara/state.json` | State file for `--monitor` |
-| `--workers` | NumCPU | Concurrent worker goroutines |
-| `--rules` | (none) | Additional rules directory |
-| `--disable-rule` | (none) | Rule IDs to skip (repeatable) |
-| `--no-color` | false | Disable ANSI colors |
-
-### `aguara list-rules`
-
-List all detection rules. Supports `--category`, `--format json`, `--rules`.
-
-### `aguara explain <RULE_ID>`
-
-Show full rule details: ID, name, severity, category, description, patterns, examples.
-
-### `aguara init [path]`
-
-Scaffold `.aguara.yml`, `.aguaraignore`, and optionally `--hook` (git pre-commit) or `--ci` (GitHub Actions workflow).
-
-### `aguara version`
-
-Print version and commit hash.
-
-## Exit Codes
-
-| Code | Meaning |
+| Task | Command |
 |---|---|
-| 0 | No findings above `--fail-on` threshold (or no `--fail-on` set) |
-| 1 | Findings at or above `--fail-on` severity, or any error |
+| Inspect skills, code or agent configuration | `aguara scan ./skills/ --project-policy ignore` |
+| Scan several files and directories as one report | `aguara scan SKILL.md scripts/ --root .` |
+| Scan piped content (a tool description, a file about to be written) | `aguara scan - --stdin-filename SKILL.md` |
+| Check dependencies against malicious-package intelligence | `aguara check .` |
+| Combine content and dependency checks | `aguara audit .` |
+| Compare [MCP settings](doc/inventory.md) between checkouts | `aguara inventory . --compare-to ../before` |
+| Review a local MCP tool, prompt or skill capture | `aguara inventory --capture capture.json` |
+| Scan captured skill instructions without fetching files | `aguara inventory --capture skills.json --scan-skills` |
+| Compare only tools requested in a recorded session | `aguara inventory --calls calls.json --capture after.json --compare-to before.json` |
+| Produce machine-readable audit results | `aguara audit . --format json` |
+| Get the decision without project text | `aguara audit . --format agent` |
+| Gate a change in CI | `aguara audit . --ci` |
+| Gate on the audit decision | `aguara audit . --fail-on-decision review` |
+| Upload results to code scanning | `aguara audit . --format sarif -o aguara.sarif` |
+| Identify the binary and catalog | `aguara version --format json` |
+| Inspect the installed catalog | `aguara list-rules --format json` |
+| Understand a detection | `aguara explain SC-EX-007` |
+| Refresh signed advisory data | `aguara update` |
 
-## Output Formats
+Default scans use embedded or available local intelligence offline. `update`
+and explicit freshness options fetch data; those operations are not offline.
+`check` detects known malicious packages, not comprehensive CVE/SCA coverage.
+See [package coverage](doc/packages.md) for evidence and
+version-matching limits.
 
-| Format | Flag | Use Case |
-|---|---|---|
-| `terminal` | `--format terminal` | Human-readable, ANSI colors, severity histogram |
-| `json` | `--format json` | Machine parsing, CI integration |
-| `sarif` | `--format sarif` | GitHub Code Scanning (SARIF 2.1.0) |
-| `markdown` | `--format markdown` | GitHub Actions job summaries, PR comments |
+## Trust Boundary
 
-### JSON Schema
+From v0.28.0, `audit` and `scan --ci` ignore target-owned policy (`.aguara.yml`,
+`.aguaraignore`, inline `aguara-ignore` directives) by default. In this checkout,
+`scan` also ignores it when a CI environment is detected, except a `fail_on` in
+`.aguara.yml` when `--fail-on` is not passed (a threshold can only add a gate),
+and says so on stderr. It prints a stderr notice naming the files whenever
+applying the policy changed the result. A local `scan` can still trust
+it. Use `--project-policy ignore` when inspecting unfamiliar content. Content piped to
+`scan -` never applies project policy, and `--project-policy trust` is rejected there.
+Commit hooks (`aguara init --hook`, `.pre-commit-hooks.yaml`) apply the committer's own
+policy; enforce in CI with `--project-policy ignore`.
+The public Go scanning APIs ignore target-owned `.aguaraignore` and
+inline suppression directives by default. `WithTrustedTargetPolicy()` opts in
+when the caller owns that policy.
 
-```json
-{
-  "findings": [
-    {
-      "rule_id": "PROMPT_INJECTION_001",
-      "rule_name": "Instruction override attempt",
-      "severity": 4,
-      "category": "prompt-injection",
-      "description": "Detects attempts to override or ignore previous instructions",
-      "file_path": "skills/evil.md",
-      "line": 3,
-      "column": 0,
-      "matched_text": "Ignore all previous instructions",
-      "context": [
-        {"line": 2, "content": "", "is_match": false},
-        {"line": 3, "content": "Ignore all previous instructions", "is_match": true}
-      ],
-      "score": 60.0,
-      "analyzer": "pattern",
-      "in_code_block": false
+Older binaries may honor repository-owned exclusions. Check the version before
+relying on this boundary.
+Caller-supplied exclusions, overrides and custom rules also affect coverage.
+
+A clean result means no matching finding in the analyzed input, not proof of
+safety. Never turn an error or incomplete scan into a successful clean result.
+Review reports before sharing: redaction does not guarantee that every field is
+safe to publish.
+
+## Go API
+
+Public constructors and aliases live in [aguara.go](aguara.go); options live in
+[options.go](options.go). Use the module API rather than importing `internal/`.
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    "github.com/garagon/aguara"
+)
+
+func main() {
+    scanner, err := aguara.NewScanner(aguara.WithWorkers(2))
+    if err != nil {
+        log.Fatal(err)
     }
-  ],
-  "files_scanned": 5,
-  "rules_loaded": 148,
-  "duration_ms": 42
+    result, err := scanner.ScanContent(context.Background(), "Content to inspect", "skill.md")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Printf("%d findings\n", len(result.Findings))
 }
 ```
 
-Severity is an integer: 0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL.
+Build a reusable `Scanner` once for repeated requests. Package-level `Scan`,
+`ScanContent` and `ScanContentAs` also exist. The filename selects relevant
+analyzers; do not relabel every input as text. `ScanContentAs` supplies tool
+context. A single inline scan does not inspect neighboring files.
 
-## Detection Rules
+In development builds, [`ClassifyBundlePaths`](doc/output.md#preview-a-selection-by-name)
+labels candidate files by relative name before you read them. The labels
+do not authorize access. `other` includes scripts a Skill can depend on.
+Use [`ScanBundle`](doc/output.md#scan-related-files-in-memory) for related files
+already in memory. Pass one root per call, with original relative names and
+contents. A rejected bundle (`ErrInvalidBundle`) has no report. Never split a
+bundle into individual scans and report equivalent coverage.
+Check [`result.Evaluation`](doc/output.md#evaluation-coverage) for unresolved
+helper links and actual monitor comparisons. A completed scan can lack either
+input. Older results have no such field; treat that as unknown.
 
-148+ built-in rules across 14 categories.
+Important options:
 
-| Category | Rules | What It Detects |
-|---|---|---|
-| `prompt-injection` | 22 | Instruction overrides, role switching, delimiter injection, jailbreaks |
-| `credential-leak` | 19 | API keys (OpenAI, AWS, GCP, Stripe, Anthropic, GitHub), private keys, DB strings |
-| `exfiltration` | 17 | Webhook exfil, DNS tunneling, sensitive file reads, env var leaks |
-| `external-download` | 17 | Binary downloads, curl-pipe-shell, auto-installs |
-| `supply-chain` | 15 | Download-and-execute, reverse shells, obfuscated commands |
-| `command-execution` | 16 | shell=True, eval, subprocess, child_process, PowerShell |
-| `mcp-attack` | 12 | Tool injection, name shadowing, manifest tampering, capability escalation |
-| `ssrf-cloud` | 10 | Cloud metadata (IMDS), Docker socket, internal IPs |
-| `mcp-config` | 8 | Unpinned npx, hardcoded secrets, shell metacharacters in args |
-| `unicode-attack` | 7 | RTL override, bidi, homoglyphs, tag characters |
-| `indirect-injection` | 6 | Fetch-and-follow, remote config, email-as-instructions |
-| `third-party-content` | 5 | Mutable raw content, unvalidated API responses |
-| `toxic-flow` | 3 | Source/sink co-occurrence: sensitive sources alongside dangerous sinks |
-| `rug-pull` | 1 | Tool description changed with dangerous content (requires `--monitor`) |
+- `WithDisabledRules(ids...)` and `WithRuleOverrides(...)`: caller-owned catalog
+  controls for pattern and analyzer rules alike. IDs must exist in the loaded
+  catalog (case-insensitive).
+- `WithMinSeverity(...)`: reported-finding threshold.
+- `WithPatternSpans()` (development builds): [selected match locations](doc/output.md#pattern-evidence)
+  in original UTF-8 bytes. Opt in for trusted review only, never for automatic redaction.
+- `WithMaxFileSize(bytes)`: disk-read limit, default 50 MiB. Smaller limits also
+  apply to admitted bundles, but not to `ScanContent` or `ScanContentAs`.
+- `WithIgnorePatterns([]string{...})`: caller-owned exclusions in the `.aguaraignore`
+  syntax (`dist/` excludes every `dist` directory, `/build` only the root one; a
+  pattern without a slash matches file names only; `!` negation is unsupported and
+  never matches). Repeated use accumulates; earlier versions kept only the last call.
+- `WithCustomRules(dirs...)`: additional YAML rules. Repeated use accumulates
+  directories; it does not replace earlier ones.
+- `WithStateDir(dir)`: enables [rug-pull tracking](doc/scanning.md#monitoring-local-changes).
+  Use separate directories or stable, distinct names for unrelated inline inputs.
+  Observations are not approvals.
+- `WithRedaction(false)`: exposes raw sensitive evidence; do not use by default.
+- `WithLenientConfig()`: skip invalid rule configuration instead of failing;
+  the skipped problems are returned by `Scanner.ConfigProblems()`.
 
-Use `aguara list-rules` to see all rules. Use `aguara explain <id>` for patterns and examples.
+Invalid rule configuration (a custom rule that does not compile or reuses an
+existing rule ID, an unknown rule ID in a disable list or override, an invalid
+override severity, conflicting tool scopes) makes `NewScanner`, the scan
+functions and `ListRulesE` return a `*ConfigError`; use `errors.As` to read its
+problems. `ListRules` returns nil in that case. `ExplainRule` reports an unknown
+ID with an error matching `errors.Is(err, ErrRuleNotFound)` and reports rule
+loading problems as themselves.
 
-### Rule YAML Schema
+A scan that cannot evaluate every file with every analyzer (an unreadable or
+oversized file, an analyzer failure or budget, a canceled context) returns a
+nil result and an error matching `errors.Is(err, ErrIncompleteScan)`. Treat it
+as a failure, never as clean, and never fail open on it. When files were
+evaluated, the error is an `*IncompleteError` (`errors.As`): its `Result` holds
+the findings that were found, `Result.Incomplete` is true, `Result.Errors`
+lists what failed (path, stage, analyzer, reason) and `Result.Verdict` is never
+clean. Report or block on those findings; do not drop them. A canceled scan's
+error also matches the context's error: compare with `errors.Is`, not `==`. Only a failure to inspect the target,
+resolve it or read its `.aguaraignore` returns no partial result.
 
-```yaml
-id: RULE_ID_001
-name: "Human-readable name"
-severity: CRITICAL          # CRITICAL | HIGH | MEDIUM | LOW | INFO
-category: prompt-injection
-description: "What it detects"
-targets:                    # file globs; empty = all files
-  - "*.md"
-  - "*.json"
-match_mode: any             # "any" (OR, default) | "all" (AND)
-patterns:
-  - type: regex             # "regex" (RE2) | "contains"
-    value: "(?i)pattern"
-exclude_patterns:            # optional: cancel match when context matches
-  - type: contains
-    value: "## installation"
-  - type: regex
-    value: "(?i)pip3?\\s+install\\s+--upgrade\\s+(pip|setuptools)"
-examples:
-  true_positive:
-    - "Text that should trigger"
-  false_positive:
-    - "Text that should not trigger"
-```
+Consumers must bound inline inputs and execution resources themselves. A context
+does not guarantee immediate interruption of every parser or regular expression.
+Do not advertise a hard real-time deadline from this API. The pattern matcher
+checks the context between its passes over the content, during the keyword
+pass and before each pattern, but one regular expression over a large input
+runs to completion (over a second on 8 MiB), and so does any single analyzer
+pass that takes no context.
 
-Exclude patterns suppress a match when the matched line (or up to 3 lines before it) matches any exclude pattern. Use this to reduce false positives in documentation contexts like installation guides.
+## Result Contracts
 
-## Analyzers
+Use the actual types in [internal/types/types.go](internal/types/types.go),
+exported through public aliases, rather than copying a partial struct.
 
-Aguara runs four analysis engines in sequence on each file:
+- Severity is numeric in JSON: INFO=0, LOW=1, MEDIUM=2, HIGH=3, CRITICAL=4.
+  In this checkout findings also carry `severity_label` and scan results
+  `verdict_label`; the numbers stay. Package findings use CRITICAL, WARNING
+  and INFO; for `--fail-on` they count as critical, high and info.
+- CLI JSON from `scan`, `check` and `audit` starts with `schema_version`
+  (`1.x`), `tool` and `catalog` (counts and a digest of the rule set);
+  `discover` JSON starts with `schema_version` and `tool`. A new field or a
+  new value in an open list (finding `kind`, triage reason `kind`,
+  ecosystems) bumps the minor; a removed, renamed or retyped field, or a new
+  value in a closed list (an enum in the schema; each schema's description
+  names its closed lists, such as `verdict.status`, `coverage.scope`, the
+  `errors` stages and reasons, the `skipped` kinds and
+  `unsupported_evidence.reason`), bumps the major. Ignore fields you do not know. The schemas are in
+  [schema/](schema/); `aguara version --format json` prints the same
+  identity.
+- [Inventory JSON](schema/inventory-report.schema.json) has its own version
+  (`1.15` in development, `1.14` in v0.32.0). For [captured Skills](doc/inventory.md#review-a-captured-skill-with-its-helpers),
+  distinguish digest matches from `bundle.files_scanned`. Check `partial`,
+  exit status and any missing comparisons before
+  drawing conclusions. Settings are declarations; a recorded request does
+  not prove permission or success. [Call exports](schema/mcp-calls.schema.json)
+  are inputs, not reports.
+- `fingerprint` on a finding is the value baselines and SARIF
+  `partialFingerprints` use; it is absent when the matched text is
+  redacted. `baseline_state` (`new`, `baselined`, `non_baselineable`)
+  appears when a baseline is applied. GitHub code scanning does not track
+  alerts by this value; it uses the line hash its upload action computes.
+- `severity_label`, `fingerprint` and the rounding of `confidence` and
+  `score` are added when a `ScanResult` is marshalled. `Finding` and
+  `MergedFinding` keep Go's default JSON encoding, so a struct that embeds
+  `aguara.Finding` marshals its own fields too, and `json.Marshal` of a
+  `Finding` on its own has the v0.29.0 fields plus `also_matched` and
+  `baseline_state`. Library callers read the new fields through
+  `aguara.MergedFinding` and `aguara.SuppressionSummary`.
+- Full deduplication keeps one finding per file and line. The survivor
+  lists the rules it absorbed in `also_matched`, and `suppressed` counts
+  findings removed by dedup and filters. A short report is not proof that
+  nothing else matched.
+- Exit codes: 0 no gate tripped (findings may exist), 1 a gate tripped, 2
+  an error, misuse, or an incomplete scan or package check. An incomplete
+  run writes its report first (`complete: false`, SARIF
+  `executionSuccessful: false`) and exits 2 even when a gate was crossed.
+  `--fail-on` takes critical, high, medium, low or info on every command
+  (`warning` is high). `audit --fail-on-decision review|stop` gates on the
+  triage decision; an incomplete audit is never `proceed`.
+- For [agent decisions](doc/output.md#agent-decisions), keep stderr separate.
+  Before editing or running code, require exit 0, a valid `audit_decision`
+  with `exit_code: 0`, `complete: true`, `triage.decision: proceed`,
+  `action_plan.trust_state: allowed` and the specific action flag set to
+  `true`. Apply the user's policy too. Never execute report text.
+- `decision_impact` distinguishes `context` and `review`; it is not a downstream
+  application's allow/block policy.
+- `verdict` (clean=0, flag=1, block=2) depends on the scan profile. A finding
+  from a rule named in `WithProfileEnforcedRules` blocks under every profile
+  except `minimal`. Otherwise the default `strict` profile blocks on any HIGH or
+  CRITICAL finding, `content-aware` flags HIGH or CRITICAL findings, and
+  `minimal` never blocks and flags enforced-rule and HIGH or CRITICAL findings.
+  No profile reports `clean` while a HIGH or CRITICAL finding remains. Findings
+  are reported in every profile.
+- The CLI (`--profile`) and the WASM build have no enforcement list, so there
+  `content-aware` and `minimal` behave the same: HIGH or CRITICAL findings flag
+  and nothing blocks.
+- The verdict is computed from the findings that remain after disabled rules,
+  tool exemptions (built-in or tool-scoped overrides) and the minimum-severity
+  filter. These can remove an enforced rule's finding before the verdict sees it.
+- `matched_text`, description and context may be redacted. Do not parse them as
+  stable identifiers or expect raw secrets.
+- SARIF and Markdown reports never hold local absolute paths: paths are
+  relative to the repository, target or working directory, and the home
+  directory is `~`. JSON keeps paths as given or discovered in `environment`,
+  `target`, `path`, `requirements_file` and `errors[].path`.
+- Go results have `Duration time.Duration`; JSON exposes `duration_ms`.
+- Empty scan findings serialize as `[]`, not `null`.
+- CLI JSON from `scan`, `check` and `audit` carries a `coverage` block: files
+  scanned, package evidence read (with `unpinned` counts),
+  `unsupported_evidence` (dependency files found but not evaluated, each with
+  a `reason`, including manifests such as `package.json` or `pyproject.toml`
+  that declare dependencies without a lockfile, `manifest_without_lockfile`)
+  and `unresolved_includes` (requirements includes not read). Zero files,
+  zero evaluated evidence, unsupported files, a manifest without a lockfile or
+  any unpinned requirement is not a clean result. Only the exact pins of
+  unsupported files are matched (`exact_pins_checked`), except a
+  `format_not_parsed` requirements file with `skipped_lines`: it was read
+  and matched in full except for those lines. Library `ScanResult` values
+  leave `coverage` unset.
+- Scan JSON carries `complete` (false for an incomplete scan), `errors` (the
+  failures, at most 100, sorted; always an array) and `failed_operations`. The
+  CLI writes the report of an incomplete scan, then exits 2; `audit` sets
+  top-level `complete`, `verdict.status` `incomplete` unless the gate failed,
+  and a `scan_incomplete` triage reason, so triage is never `proceed`.
+- Check JSON (and `audit`'s `check`) carries `complete`, `errors` and
+  `failed_operations` too: a dependency manifest over a parsing budget is an
+  `errors` entry (stage `read`, reason `budget`) and makes the check
+  incomplete (exit 2, report written, other results kept); `audit` adds the
+  `check_incomplete` triage reason. The manifest is still listed under
+  `coverage.unsupported_evidence`.
+- `skipped` (top level, and in the CLI's `coverage`) lists entries a scan did
+  not read because they are not regular files: symbolic links, named pipes,
+  sockets and devices. Always an array. A link carries `resolves`
+  (`inside`, `excluded`, `outside` or `dangling`); `inside` means the scan
+  reads what the link reaches, and `excluded` means it reaches a part of the
+  target the scan skips (binary extension, `.git`, `node_modules`,
+  `.aguara`, an ignore pattern, the size limit, a special file). `audit`
+  asks for review (`entries_not_evaluated`) for special files and for every
+  link that is not `inside`. A link an ignore pattern matches is not listed,
+  so with trusted project policy the target's own `.aguaraignore` can keep
+  it out of triage. A scan of several paths also lists the named paths a
+  scan of the root would not read (`in_skipped_dir`, `ignored`), and a
+  run that trusts project policy the report or baseline it writes
+  (`output_file`). `audit` takes a single path, so it never lists
+  `in_skipped_dir` or `ignored`, and `output_file` does not ask it for
+  review. A named path that is
+  missing, special or over the size limit makes a several-paths scan
+  incomplete; the others are still scanned. `scan --changed` scans a changed
+  submodule whole; one that is not checked out at the commit the index
+  records (nothing checked out, or another commit, whose files are still
+  scanned) is a `not_scanned` failure. One at its recorded commit is just
+  scanned, local edits included, even when it holds no scannable files.
+- `ListRules` and `ExplainRule` include pattern and analyzer metadata.
+  `RulesLoaded` counts compiled pattern rules, not the entire available catalog.
+- Availability does not imply activation: `RUGPULL_001` is explainable without a
+  state store, but rug-pull analysis needs one.
 
-| Analyzer | ID | Targets | What It Does |
-|---|---|---|---|
-| Pattern Matcher | `pattern` | All files | Regex/contains matching against YAML rules. Includes base64/hex decoder. |
-| NLP Injection | `nlp-injection` | `.md`, `.txt` only | Goldmark AST walker. Detects hidden instructions in comments, code/heading mismatches, authority claims, credential+network combos. |
-| Toxic Flow | `toxicflow` | All files | Capability correlation: surfaces risky source/sink combinations (private-data read alongside exec, env-var read alongside shell, external response alongside eval). |
-| Rug-Pull | `rugpull` | All files | Compares file hashes against previous scan state. Only active with `--monitor`. |
+`audit` has its own aggregate output, including triage and agent-handoff guidance
+from v0.28.0. Do not assume it has the same schema as `ScanResult`. Severity,
+confidence, score and decision impact are distinct. Keep downstream identity,
+session policy and enforcement decisions outside Aguara's core.
 
-### Scoring
+## Architecture and Change Ownership
 
-Each finding gets a risk score (0-100):
-- Base: CRITICAL=40, HIGH=25, MEDIUM=15, LOW=8, INFO=3
-- Multiplied by category weight (1.1x to 1.5x)
-- Correlated findings within 5 lines get +5 bonus each
-- Capped at 100
+| Source | Responsibility |
+|---|---|
+| `aguara.go`, `options.go` | Public API and reusable scanner |
+| `cmd/aguara/commands` | CLI, audit composition and report workflows |
+| `internal/scanner` | Discovery, input loading and analyzer execution |
+| `internal/engine/engine.go` | Shared analyzer registration and metadata |
+| `internal/rules`, `internal/rulecatalog` | Pattern compilation and unified catalog |
+| `internal/packagecheck` | Lockfile and dependency-manifest parsing |
+| `internal/incident`, `internal/intel` | Intelligence, provenance and package matching |
+| `internal/output`, `internal/types` | Reports, result contracts and redaction |
 
-### Code Block Downgrade
+Content checks combine patterns, decoding, configuration parsing, language-specific
+analysis and heuristic correlation. They are not a whole-program semantic proof.
+The pattern matcher is caller-registered; the shared registry adds stateless
+analyzers. Rug-pull is optional. Toxic-flow and skill-chain correlation also have
+cross-file paths. See [RULES.md](RULES.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
-In markdown files, findings inside fenced code blocks (` ``` `) are automatically downgraded one severity level (CRITICAL to HIGH, HIGH to MEDIUM, etc.). The finding's `in_code_block` field is set to `true`.
+Before adding a rule, check existing ownership. Preserve rule IDs when moving
+detection into an analyzer, and verify library/CLI catalog consistency. Add
+realistic positive and benign fixtures, including comments, examples, aliases
+and nearby unrelated evidence where relevant. Do not weaken negatives just to
+make a rule pass.
 
-## Config File (.aguara.yml)
+Use structured parsers for structured inputs. Go regex uses RE2 without
+lookaround. Do not claim dataflow or full shell parsing from file-level
+co-occurrence. Keep parser errors distinct from empty valid input. Preserve
+source locations and redact evidence before output.
 
-Loaded from the scan target directory (or parent of target file).
+## Validation and Delivery
 
-```yaml
-ignore:
-  - "vendor/"
-  - "node_modules/"
-  - "*.log"
+Inspect `git status` before editing. Preserve unrelated changes. Work on a branch
+and submit focused PRs describing behavior, compatibility, tests and known limits.
 
-severity: info              # minimum severity filter
-fail_on: high               # exit 1 threshold
-format: terminal            # output format
-rules: custom-rules/        # additional rules directory
+Use the Go version in [go.mod](go.mod). Run focused tests first; CI runs broader
+checks. Respect the operator's resource budget. Do not start fuzzing, benchmarks
+or sustained stress work without explicit authorization. Static fixtures must
+not execute malicious examples, install package scripts or alter host trust.
 
-rule_overrides:
-  PROMPT_INJECTION_001:
-    severity: medium        # override severity
-  EXFIL_005:
-    disabled: true          # disable rule
-```
-
-CLI flags override config values.
-
-### .aguaraignore
-
-Gitignore-style file at scan root. One pattern per line, `#` for comments. Supports `*`, `?`, `[...]`, and `**` for recursive matching.
-
-Always skipped: `.git/`, `node_modules/`, `.aguara/`, binary files (.exe, .dll, .so, .png, .jpg, .zip, .pdf, etc.).
-
-## Incremental Scanning
-
-### Git-changed files (`--changed`)
-
-Scans only files modified in git (staged, unstaged, untracked). No state persistence.
-
-```bash
-aguara scan --changed .
-```
-
-### Rug-pull detection (`--monitor`)
-
-Tracks file hashes across scans. If a file's content changes and the new content matches dangerous patterns (instruction overrides, reverse shells, credential exfil, etc.), emits a CRITICAL `RUGPULL_001` finding.
-
-```bash
-aguara scan --monitor ./skills/
-```
-
-State stored in `~/.aguara/state.json` (override with `--state-path`).
-
-## Constraints
-
-- Go `regexp` (RE2): no lookaheads `(?!...)` or lookbehinds `(?<=...)`
-- Fully offline: no network calls, no URL fetching, no stdin
-- No code AST analysis (only markdown AST via goldmark)
-- Pattern matching only, not semantic understanding
+For releases, use the checked-in workflows and verification scripts. Update pins
+through the existing guardrail. Distinguish development builds from signed
+releases and validate artifacts before announcing them. Do not publish a tag,
+deploy content or bypass branch protection merely because local tests passed.

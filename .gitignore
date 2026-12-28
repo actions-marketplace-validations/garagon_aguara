@@ -3,6 +3,9 @@
 *.exe
 *.test
 /.bench/
+# GoReleaser output. It is written before the builds run, so an untracked
+# dist/ would mark release binaries as built from a modified tree.
+/dist/
 
 # IDE
 .idea/
@@ -16,6 +19,7 @@ Thumbs.db
 
 # Claude Code
 .claude/
+/CLAUDE.local.md
 
 # Test fixtures and tooling (anchored to repo root so committed
 # .github/scripts/ stays tracked).

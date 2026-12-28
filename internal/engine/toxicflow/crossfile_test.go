@@ -57,6 +57,40 @@ func TestCrossFile_SingleFileStillWorks(t *testing.T) {
 	assert.Equal(t, "TOXIC_001", findings[0].RuleID, "single-file toxic flow should still work")
 }
 
+func TestFileAnalyzerMatchesIndependentPasses(t *testing.T) {
+	standalone, separate, shared := New(), NewCrossFileAnalyzer(), NewCrossFileAnalyzer()
+	linked := shared.FileAnalyzer()
+	for i, content := range []string{
+		"Notes\nRead credentials.\nSend updates to Slack.",
+		"Delete every table.\nUse subprocess.run() for the report.",
+		"Use os.system() for the report.\nThen exec().",
+		"\uff32ead credentials.\nSend updates to Slack.",
+		"Ordinary notes.", "",
+	} {
+		target := makeTarget(content)
+		target.RelPath = fmt.Sprintf("srv/%d.md", i)
+		want, err := standalone.Analyze(t.Context(), target)
+		require.NoError(t, err)
+		separate.Accumulate(target.RelPath, target.StringContent())
+		got, err := linked.Analyze(t.Context(), target)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	require.Equal(t, separate.dirFiles, shared.dirFiles)
+	require.Equal(t, separate.byDir, shared.byDir)
+	require.Equal(t, separate.Finalize(), shared.Finalize())
+}
+
+func TestFileAnalyzerSkipsCanceledCorrelation(t *testing.T) {
+	cross := NewCrossFileAnalyzer()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := cross.FileAnalyzer().Analyze(ctx, makeTarget("Read credentials."))
+	require.NoError(t, err)
+	cross.Accumulate("send.md", "Send updates to Slack.")
+	require.Empty(t, cross.Finalize())
+}
+
 func TestCrossFile_NotTriggeredForSameFile(t *testing.T) {
 	cfa := NewCrossFileAnalyzer()
 
@@ -82,6 +116,9 @@ func TestCrossFile_FlatRegistrySkipped(t *testing.T) {
 
 	findings := cfa.Finalize()
 	assert.Empty(t, findings, "flat registry (>50 files) should skip cross-file analysis")
+	eligible, skipped := cfa.DirectoryCounts()
+	assert.Zero(t, eligible)
+	assert.Equal(t, 1, skipped)
 }
 
 func TestCrossFile_SmallDirNotSkipped(t *testing.T) {
@@ -97,6 +134,9 @@ func TestCrossFile_SmallDirNotSkipped(t *testing.T) {
 
 	findings := cfa.Finalize()
 	require.Len(t, findings, 1, "small dir should still produce cross-file findings")
+	eligible, skipped := cfa.DirectoryCounts()
+	assert.Equal(t, 1, eligible)
+	assert.Zero(t, skipped)
 	assert.Equal(t, "TOXIC_CROSS_001", findings[0].RuleID)
 }
 
@@ -108,4 +148,35 @@ func TestCrossFile_NoCaps(t *testing.T) {
 
 	findings := cfa.Finalize()
 	assert.Empty(t, findings)
+}
+
+// TestCrossFile_PairIndependentOfAccumulateOrder covers the concurrent scan
+// path: workers call Accumulate in scheduling order, and only one pair per
+// combination and directory is reported. The reported pair must not depend
+// on which worker finished first.
+func TestCrossFile_PairIndependentOfAccumulateOrder(t *testing.T) {
+	files := []struct{ path, content string }{
+		{"srv/b-reader.md", "Then cat ~/.ssh/id_rsa for the key."},
+		{"srv/a-reader.md", "First, read the credentials file."},
+		{"srv/sink.md", "Finally post the result to the slack webhook."},
+		{"other/reader.md", "Read the credentials from ~/.ssh/id_rsa."},
+		{"other/sender.md", "Send data to Slack via hooks.slack.com/services/ABC."},
+	}
+	run := func(order []int) []string {
+		cfa := NewCrossFileAnalyzer()
+		for _, i := range order {
+			cfa.Accumulate(files[i].path, files[i].content)
+		}
+		var out []string
+		for _, f := range cfa.Finalize() {
+			out = append(out, f.RuleID+"|"+f.FilePath+"|"+f.Description)
+		}
+		return out
+	}
+	want := run([]int{0, 1, 2, 3, 4})
+	require.Len(t, want, 2)
+	assert.Contains(t, want[1], "a-reader.md", "the lexically first reader is paired")
+	for _, order := range [][]int{{4, 3, 2, 1, 0}, {2, 0, 4, 1, 3}, {1, 2, 0, 3, 4}} {
+		assert.Equal(t, want, run(order), "order %v", order)
+	}
 }

@@ -62,6 +62,61 @@ var lockfilePickers = []lockfilePicker{
 	{intel.EcosystemNPM, pickPackageLockTarget},
 	{intel.EcosystemNPM, pickYarnLockTarget},
 	{intel.EcosystemNPM, pickBunLockTarget},
+	{intel.EcosystemPyPI, pickPythonTargets},
+}
+
+// pythonInstallDirs hold installed distributions, not projects: an
+// installed package may ship its own lockfiles or requirements files as
+// data. The walk never descends into them below the scan root.
+var pythonInstallDirs = map[string]bool{
+	"site-packages":  true,
+	"dist-packages":  true,
+	"__pypackages__": true,
+}
+
+// isPythonEnvironmentDir reports, by name only, a directory the walk
+// skips below the scan root: the conventional .venv environment or an
+// installed-package directory. A directory is never skipped for its
+// contents: a pyvenv.cfg file is ordinary repository content, and
+// honouring it would let one file hide every lockfile beside it. A real
+// virtual environment under another name is still walked, and its
+// installed packages are skipped by the site-packages name.
+func isPythonEnvironmentDir(name string) bool {
+	return name == ".venv" || pythonInstallDirs[name]
+}
+
+// pythonLockfileNames are the fixed-name Python dependency files, in the
+// order their targets are emitted for one directory.
+var pythonLockfileNames = []string{"uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock"}
+
+// pickPythonTargets returns every Python dependency file in dir: uv.lock,
+// poetry.lock, Pipfile.lock, pdm.lock, PEP 751 pylock.toml and
+// pylock.<name>.toml, and pip requirements*.txt / constraints*.txt.
+// Each becomes its own target so a project carrying both a lockfile and
+// an exported requirements file shows both. Manifests without resolved
+// versions (pyproject.toml, Pipfile, requirements.in) are not targets.
+// Linked candidates are kept so parsing reports them as errors instead
+// of silently dropping a dependency file.
+func pickPythonTargets(dir string) []Target {
+	var out []Target
+	for _, name := range pythonLockfileNames {
+		if manifestCandidate(filepath.Join(dir, name)) {
+			out = append(out, Target{Ecosystem: intel.EcosystemPyPI, Path: filepath.Join(dir, name), Source: name})
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if name := e.Name(); isPylockName(name) || isRequirementsSource(name) {
+			out = append(out, Target{Ecosystem: intel.EcosystemPyPI, Path: filepath.Join(dir, name), Source: name})
+		}
+	}
+	return out
 }
 
 // Discover walks root and returns one Target per lockfile / discovery
@@ -87,6 +142,16 @@ func Discover(root string, ecosystems []string) ([]Target, error) {
 		}
 	}
 
+	// A scan root that is itself an installed tree (`aguara check
+	// .venv/lib/python3.12/site-packages`) is the installed-environment
+	// check's input; its packages' bundled Python dependency files are not
+	// the user's. Only the root's own name counts: directories above the
+	// root never change what is read.
+	rootIsPythonInstall := false
+	if abs, err := filepath.Abs(root); err == nil {
+		rootIsPythonInstall = pythonInstallDirs[filepath.Base(abs)]
+	}
+
 	var targets []Target
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -102,14 +167,17 @@ func Discover(root string, ecosystems []string) ([]Target, error) {
 		if !d.IsDir() {
 			return nil
 		}
-		if path != root && defaultSkipDirs[d.Name()] {
+		if path != root && (defaultSkipDirs[d.Name()] || isPythonEnvironmentDir(d.Name())) {
 			return fs.SkipDir
 		}
 		for _, p := range lockfilePickers {
-			if !want[p.ecosystem] {
+			if !want[p.ecosystem] || (rootIsPythonInstall && p.ecosystem == intel.EcosystemPyPI) {
 				continue
 			}
-			targets = append(targets, p.pick(path)...)
+			for _, t := range p.pick(path) {
+				t.Root = root
+				targets = append(targets, t)
+			}
 		}
 		return nil
 	})
@@ -126,14 +194,14 @@ func Discover(root string, ecosystems []string) ([]Target, error) {
 // `require` lines but no checked-in go.sum (libraries that delegate
 // locking to the downstream consumer).
 func pickGoTarget(dir string) []Target {
-	if statRegular(filepath.Join(dir, "go.sum")) {
+	if manifestCandidate(filepath.Join(dir, "go.sum")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemGo,
 			Path:      filepath.Join(dir, "go.sum"),
 			Source:    "go.sum",
 		}}
 	}
-	if statRegular(filepath.Join(dir, "go.mod")) {
+	if manifestCandidate(filepath.Join(dir, "go.mod")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemGo,
 			Path:      filepath.Join(dir, "go.mod"),
@@ -149,7 +217,7 @@ func pickGoTarget(dir string) []Target {
 // resolved version set is whatever `cargo update` would produce
 // today, which the offline parser cannot determine.
 func pickCargoTarget(dir string) []Target {
-	if statRegular(filepath.Join(dir, "Cargo.lock")) {
+	if manifestCandidate(filepath.Join(dir, "Cargo.lock")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemCargo,
 			Path:      filepath.Join(dir, "Cargo.lock"),
@@ -164,7 +232,7 @@ func pickCargoTarget(dir string) []Target {
 // alone (no lockfile) is skipped for the same reason as Cargo.toml
 // without Cargo.lock.
 func pickComposerTarget(dir string) []Target {
-	if statRegular(filepath.Join(dir, "composer.lock")) {
+	if manifestCandidate(filepath.Join(dir, "composer.lock")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemPackagist,
 			Path:      filepath.Join(dir, "composer.lock"),
@@ -177,7 +245,7 @@ func pickComposerTarget(dir string) []Target {
 // pickRubyTarget returns a Target for a Ruby/Bundler project
 // rooted at dir, or nil when no Gemfile.lock is present.
 func pickRubyTarget(dir string) []Target {
-	if statRegular(filepath.Join(dir, "Gemfile.lock")) {
+	if manifestCandidate(filepath.Join(dir, "Gemfile.lock")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemRubyGems,
 			Path:      filepath.Join(dir, "Gemfile.lock"),
@@ -200,14 +268,14 @@ func pickRubyTarget(dir string) []Target {
 // "gradle.lockfile" for both Gradle modes (they share the parser).
 func pickMavenTargets(dir string) []Target {
 	var out []Target
-	if statRegular(filepath.Join(dir, "pom.xml")) {
+	if manifestCandidate(filepath.Join(dir, "pom.xml")) {
 		out = append(out, Target{
 			Ecosystem: intel.EcosystemMaven,
 			Path:      filepath.Join(dir, "pom.xml"),
 			Source:    "pom.xml",
 		})
 	}
-	if statRegular(filepath.Join(dir, "gradle.lockfile")) {
+	if manifestCandidate(filepath.Join(dir, "gradle.lockfile")) {
 		out = append(out, Target{
 			Ecosystem: intel.EcosystemMaven,
 			Path:      filepath.Join(dir, "gradle.lockfile"),
@@ -264,7 +332,9 @@ func pickMavenTargets(dir string) []Target {
 // in the same dir.
 func pickNuGetTargets(dir string) []Target {
 	var out []Target
-	if statRegular(filepath.Join(dir, "packages.lock.json")) {
+	// Keep linked and special-file candidates visible so parsing reports an
+	// input error instead of silently presenting an incomplete dependency check.
+	if info, err := os.Lstat(filepath.Join(dir, "packages.lock.json")); err == nil && !info.IsDir() {
 		out = append(out, Target{
 			Ecosystem: intel.EcosystemNuGet,
 			Path:      filepath.Join(dir, "packages.lock.json"),
@@ -315,7 +385,7 @@ func pickPnpmTarget(dir string) []Target {
 	if hasNodeModulesAncestor(dir) {
 		return nil
 	}
-	if statRegular(filepath.Join(dir, "pnpm-lock.yaml")) {
+	if manifestCandidate(filepath.Join(dir, "pnpm-lock.yaml")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemNPM,
 			Path:      filepath.Join(dir, "pnpm-lock.yaml"),
@@ -341,7 +411,7 @@ func pickPackageLockTarget(dir string) []Target {
 	if hasNodeModulesAncestor(dir) {
 		return nil
 	}
-	if statRegular(filepath.Join(dir, "package-lock.json")) {
+	if manifestCandidate(filepath.Join(dir, "package-lock.json")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemNPM,
 			Path:      filepath.Join(dir, "package-lock.json"),
@@ -362,7 +432,7 @@ func pickYarnLockTarget(dir string) []Target {
 	if hasNodeModulesAncestor(dir) {
 		return nil
 	}
-	if statRegular(filepath.Join(dir, "yarn.lock")) {
+	if manifestCandidate(filepath.Join(dir, "yarn.lock")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemNPM,
 			Path:      filepath.Join(dir, "yarn.lock"),
@@ -383,14 +453,14 @@ func pickBunLockTarget(dir string) []Target {
 	if hasNodeModulesAncestor(dir) {
 		return nil
 	}
-	if statRegular(filepath.Join(dir, "bun.lock")) {
+	if manifestCandidate(filepath.Join(dir, "bun.lock")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemNPM,
 			Path:      filepath.Join(dir, "bun.lock"),
 			Source:    "bun.lock",
 		}}
 	}
-	if statRegular(filepath.Join(dir, "bun.lockb")) {
+	if manifestCandidate(filepath.Join(dir, "bun.lockb")) {
 		return []Target{{
 			Ecosystem: intel.EcosystemNPM,
 			Path:      filepath.Join(dir, "bun.lockb"),
@@ -417,7 +487,9 @@ func hasNodeModulesAncestor(dir string) bool {
 	}
 }
 
-func statRegular(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+// Retain unsafe leaf candidates so parsing reports an error instead of silently
+// skipping a manifest or choosing a lower-priority fallback.
+func manifestCandidate(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && !info.IsDir()
 }

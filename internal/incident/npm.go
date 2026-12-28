@@ -1,7 +1,7 @@
 package incident
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"github.com/garagon/aguara/internal/intel"
+	"github.com/garagon/aguara/internal/jsonfields"
 	"github.com/garagon/aguara/internal/packagecheck"
+	"github.com/garagon/aguara/internal/safefile"
 )
 
 // NPMPackage is a package parsed from a node_modules entry's package.json.
@@ -69,8 +71,12 @@ func CheckNPM(opts CheckOptions) (*CheckResult, error) {
 	// so the CLI can pass a refreshed local snapshot without
 	// touching package-level state.
 	matcher := matcherFor(opts)
-	packages := readInstalledNPMPackages(root)
+	packages, unread, err := readInstalledNPMPackages(root)
+	if err != nil {
+		return nil, err
+	}
 	result.PackagesRead = len(packages)
+	result.Findings = append(result.Findings, unreadManifestFindings(root, unread)...)
 	// npmFindings counts findings emitted by the npm package-match
 	// step only. Mirrors the per-ecosystem accounting the
 	// packagecheck path uses for its six ecosystems.
@@ -98,13 +104,20 @@ func CheckNPM(opts CheckOptions) (*CheckResult, error) {
 		// advisory ID (e.g. SOCKET-*) over the OSV one (MAL-*) when
 		// both are present, keeping the finding's advisory token
 		// stable across `aguara check` and `aguara check --fresh`.
+		// The title names every matching advisory, as advisory_ids does.
 		hit := hits[0]
+		ids := matchIDs(hits)
 		result.Findings = append(result.Findings, Finding{
 			Severity:    SevCritical,
-			Title:       fmt.Sprintf("%s %s is a known compromised npm package (%s)", pkg.Name, pkg.Version, hit.Record.ID),
+			Kind:        KindCompromisedPackage,
+			Title:       fmt.Sprintf("%s %s is a known compromised npm package (%s)", pkg.Name, pkg.Version, strings.Join(ids, ", ")),
 			Detail:      hit.Record.Summary,
 			Path:        pkg.Dir,
 			Remediation: fmt.Sprintf("Remove %s@%s, audit recent runs of the surrounding pipeline, and rotate any tokens this environment has held.", pkg.Name, pkg.Version),
+			AdvisoryIDs: ids,
+			Ecosystem:   intel.EcosystemNPM,
+			Package:     pkg.Name,
+			Version:     pkg.Version,
 		})
 		npmFindings++
 	}
@@ -163,10 +176,18 @@ func resolveNPMRoot(p string) (string, error) {
 // examples/ or fixtures/ subtree may contain a stray package.json
 // that npm does not treat as an installed dependency; those are
 // skipped so they cannot trigger a false-positive compromise finding.
-func readInstalledNPMPackages(root string) []NPMPackage {
-	var pkgs []NPMPackage
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+//
+// A manifest larger than maxInstalledManifestBytes is an error rather than
+// a package left out: padding a package.json must not hide the package.
+// A manifest that is not a readable regular file, and a directory that
+// cannot be listed, are returned in unread so the check can say they were
+// not evaluated.
+func readInstalledNPMPackages(root string) (pkgs []NPMPackage, unread []unreadManifest, err error) {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if path != root {
+				unread = append(unread, unreadManifest{path: path, reason: "could not be listed"})
+			}
 			return nil
 		}
 		if d.IsDir() {
@@ -178,14 +199,73 @@ func readInstalledNPMPackages(root string) []NPMPackage {
 		if !isInstalledPackageManifest(path, root) {
 			return nil
 		}
-		pkg := parseNPMPackage(path)
+		pkg, reason, err := readNPMPackage(path)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			unread = append(unread, unreadManifest{path: path, reason: reason})
+			return nil
+		}
 		if pkg.Name != "" && pkg.Version != "" {
 			pkgs = append(pkgs, pkg)
 		}
 		return nil
 	})
-	return pkgs
+	if err != nil {
+		return nil, nil, err
+	}
+	return pkgs, unread, nil
 }
+
+// unreadManifest is an installed package.json, or a directory under
+// node_modules, that the check could not read.
+type unreadManifest struct {
+	path, reason string
+}
+
+// maxUnreadFindings bounds the WARNING findings for unread manifests; the
+// rest are counted in one more finding.
+const maxUnreadFindings = 100
+
+// unreadManifestFindings turns unread manifests into WARNING findings: the
+// packages they describe were not checked. The title names the manifest
+// relative to the directory that holds the node_modules tree at root, so
+// no report carries the local directory in free text; Path keeps the
+// directory as discovered.
+func unreadManifestFindings(root string, unread []unreadManifest) []Finding {
+	var findings []Finding
+	for i, u := range unread {
+		if i == maxUnreadFindings {
+			findings = append(findings, Finding{
+				Severity: SevWarning,
+				Kind:     KindUnreadManifest,
+				Title:    fmt.Sprintf("%d more installed package manifests or directories could not be read; their packages were not checked", len(unread)-maxUnreadFindings),
+			})
+			break
+		}
+		name := u.path
+		if rel, err := filepath.Rel(filepath.Dir(root), u.path); err == nil && !strings.HasPrefix(rel, "..") {
+			name = filepath.ToSlash(rel)
+		}
+		dir, what := filepath.Dir(u.path), "Installed package manifest "+name
+		if u.reason == "could not be listed" {
+			dir, what = u.path, "Directory "+name
+		}
+		findings = append(findings, Finding{
+			Severity:    SevWarning,
+			Kind:        KindUnreadManifest,
+			Title:       fmt.Sprintf("%s %s; its packages were not checked", what, u.reason),
+			Path:        dir,
+			Remediation: "Inspect this package directory by hand: only a readable regular package.json can be checked against package intelligence.",
+		})
+	}
+	return findings
+}
+
+// maxInstalledManifestBytes bounds one installed package.json, matching the
+// dependency-file limit of the lockfile parsers.
+const maxInstalledManifestBytes = 50 << 20
 
 // isInstalledPackageManifest returns true when path is reachable from
 // root via a canonical install layout. Two layouts are accepted:
@@ -256,21 +336,44 @@ func isInstalledPackageManifest(path, root string) bool {
 
 // parseNPMPackage reads a package.json and extracts the name and
 // version fields. Returns a zero-value NPMPackage if the file is
-// malformed or missing those fields.
+// malformed, missing those fields, unreadable or too large.
 func parseNPMPackage(path string) NPMPackage {
-	pkg := NPMPackage{Dir: filepath.Dir(path)}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return pkg
+	pkg, _, _ := readNPMPackage(path)
+	return pkg
+}
+
+// readNPMPackage is parseNPMPackage with the size limit as an error. The
+// read follows a symbolic link (package managers link installed trees) but
+// never blocks on a named pipe or device. A manifest that cannot be read
+// returns why in unread, so the caller can report it.
+func readNPMPackage(path string) (pkg NPMPackage, unread string, err error) {
+	pkg = NPMPackage{Dir: filepath.Dir(path)}
+	data, readErr := safefile.ReadRegular(path, true, maxInstalledManifestBytes)
+	var notRegular *safefile.NotRegularError
+	switch {
+	case errors.Is(readErr, safefile.ErrTooLarge):
+		return pkg, "", fmt.Errorf("npm check: %s exceeds %d-byte limit", path, maxInstalledManifestBytes)
+	case errors.As(readErr, &notRegular):
+		return pkg, "is a " + safefile.DescribeMode(notRegular.Mode) + ", not a regular file", nil
+	case readErr != nil:
+		return pkg, "could not be read", nil
+	}
+	// Millions of padding keys would cost gigabytes to decode; like an
+	// oversized manifest, that fails the check instead of hiding the
+	// package.
+	if err := packagecheck.CheckJSONNodeBudget(data, "package.json"); err != nil {
+		return pkg, "", fmt.Errorf("npm check: %s: %w", path, err)
 	}
 	var manifest struct {
 		Name    string `json:"name"`
 		Version string `json:"version"`
 	}
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return pkg
+	if jsonfields.Decode(data,
+		jsonfields.Field{Name: "name", To: &manifest.Name},
+		jsonfields.Field{Name: "version", To: &manifest.Version}) != nil {
+		return pkg, "", nil // malformed: not a package, as before
 	}
 	pkg.Name = manifest.Name
 	pkg.Version = manifest.Version
-	return pkg
+	return pkg, "", nil
 }

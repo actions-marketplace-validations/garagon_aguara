@@ -23,13 +23,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.25"
+          go-version: "1.27"
 
       - name: Run Aguara action (default — SARIF)
         id: scan
@@ -60,18 +60,28 @@ jobs:
             exit 1
           fi
           jq '.runs[0].tool.driver.name' aguara-results.sarif
+          # A path below the repository root still yields repository-relative
+          # locations, and every rule carries a security-severity score.
+          if ! jq -e '[.runs[0].results[].locations[0].physicalLocation.artifactLocation.uri | startswith("internal/rules/builtin/")] | all' aguara-results.sarif >/dev/null; then
+            echo "::error::SARIF locations are not relative to the repository root"
+            exit 1
+          fi
+          if ! jq -e '[.runs[0].tool.driver.rules[].properties["security-severity"] | tonumber] | all(. >= 0 and . <= 10)' aguara-results.sarif >/dev/null; then
+            echo "::error::SARIF rules lack a security-severity score"
+            exit 1
+          fi
 
   test-action-json:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.25"
+          go-version: "1.27"
 
       - name: Run Aguara action (JSON, no SARIF upload)
         id: scan
@@ -96,34 +106,42 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.25"
+          go-version: "1.27"
 
       - name: Run Aguara action (fail-on critical, clean fixture, expect exit 0)
         uses: ./
         with:
           path: ./.github/test-fixtures/clean/
           fail-on: critical
+          sarif-category: test-action-clean
           upload-sarif: 'false'
           # Build the binary from the same exact commit as action.yml.
           install-script-ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Verify SARIF category and invocation
+        run: |
+          if ! jq -e '.runs[0].automationDetails.id == "test-action-clean/" and .runs[0].invocations[0].exitCode == 0' aguara-results.sarif >/dev/null; then
+            echo "::error::sarif-category or the invocation exit code is missing"
+            exit 1
+          fi
 
   test-action-untrusted-policy:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.25"
+          go-version: "1.27"
 
       - name: Run Aguara action against a self-suppressing repository
         id: scan

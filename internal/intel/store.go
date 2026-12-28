@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/garagon/aguara/internal/safefile"
 )
 
 // Store reads and writes a Snapshot to a directory on disk. It is
@@ -35,9 +36,14 @@ const snapshotFileName = "snapshot.json"
 // a local snapshot as "previously verified by a signed bundle".
 const verifiedMarkerFileName = "verified.json"
 
+// Legacy markers could also be written by signature-bypassed refreshes.
+// Their matching digest cannot establish publisher authentication.
+const verifiedMarkerVersion = 2
+
 // verifiedMarker binds a local snapshot to a successful signature
 // verification by recording the SHA-256 of the exact snapshot bytes.
 type verifiedMarker struct {
+	SchemaVersion  int       `json:"schema_version"`
 	SnapshotSHA256 string    `json:"snapshot_sha256"`
 	VerifiedAt     time.Time `json:"verified_at"`
 }
@@ -76,6 +82,26 @@ func DefaultStore() (*Store, error) {
 	return &Store{Dir: filepath.Join(home, ".aguara", "intel")}, nil
 }
 
+// maxMarkerBytes bounds the provenance marker, a small JSON document.
+const maxMarkerBytes = 1 << 20
+
+// readSnapshot reads the snapshot file, at most maxBytes of it. The file
+// must be a regular file: a named pipe or device in the cache is an error
+// instead of a read that blocks or never ends. A missing file returns an
+// error matching os.ErrNotExist.
+func (s *Store) readSnapshot(maxBytes int64) ([]byte, error) {
+	data, err := safefile.ReadRegular(s.snapshotPath(), true, maxBytes)
+	switch {
+	case errors.Is(err, safefile.ErrTooLarge):
+		return nil, fmt.Errorf("intel store: snapshot exceeds %d bytes (cap)", maxBytes)
+	case errors.Is(err, os.ErrNotExist):
+		return nil, err
+	case err != nil:
+		return nil, fmt.Errorf("intel store: read %s: %w", s.snapshotPath(), err)
+	}
+	return data, nil
+}
+
 // snapshotPath returns the path to the on-disk snapshot file.
 func (s *Store) snapshotPath() string { return filepath.Join(s.Dir, snapshotFileName) }
 
@@ -95,27 +121,19 @@ func (s *Store) ensureDir() error {
 // caller should fall back to the embedded snapshot rather than
 // erroring out.
 //
-// Load enforces the MaxSnapshotBytes cap by using io.LimitReader,
-// so a malicious or corrupted file cannot cause unbounded
-// allocation. The schema version is checked; unknown versions
+// Load enforces the MaxSnapshotBytes cap with a bounded read of a
+// regular file, so a malicious or corrupted file (or a named pipe or
+// device in its place) cannot cause unbounded allocation or block. The schema version is checked; unknown versions
 // produce an error so a newer Aguara binary writing a v2 snapshot
 // does not get silently misread by an older binary.
 func (s *Store) Load() (*Snapshot, error) {
-	f, err := os.Open(s.snapshotPath())
+	return s.load(MaxSnapshotBytes)
+}
+
+func (s *Store) load(maxBytes int64) (*Snapshot, error) {
+	data, err := s.readSnapshot(maxBytes)
 	if err != nil {
 		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	// LimitReader caps how much we will accept. +1 byte so we can
-	// distinguish "exactly the cap" from "exceeded the cap".
-	limited := io.LimitReader(f, MaxSnapshotBytes+1)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		return nil, fmt.Errorf("intel store: read %s: %w", s.snapshotPath(), err)
-	}
-	if int64(len(data)) > MaxSnapshotBytes {
-		return nil, fmt.Errorf("intel store: snapshot exceeds %d bytes (cap)", MaxSnapshotBytes)
 	}
 
 	var snap Snapshot
@@ -142,6 +160,7 @@ func (s *Store) Load() (*Snapshot, error) {
 // Save validates snap by re-marshalling the JSON before writing so
 // a struct that cannot serialise (e.g. an exotic time) errors out
 // before the on-disk file is touched.
+// Plain saves invalidate any verified marker, even for identical snapshot bytes.
 func (s *Store) Save(snap Snapshot) error {
 	data, err := s.marshalForSave(snap)
 	if err != nil {
@@ -150,7 +169,12 @@ func (s *Store) Save(snap Snapshot) error {
 	if err := s.ensureDir(); err != nil {
 		return fmt.Errorf("intel store: mkdir: %w", err)
 	}
-	return s.atomicWrite(s.snapshotPath(), data)
+	return s.atomicWriteBeforeRename(s.snapshotPath(), data, func() error {
+		if err := os.Remove(s.verifiedMarkerPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("intel store: invalidate verified marker: %w", err)
+		}
+		return nil
+	})
 }
 
 // SaveVerified persists snap AND a provenance marker (verified.json)
@@ -177,6 +201,7 @@ func (s *Store) SaveVerified(snap Snapshot) error {
 	}
 	sum := sha256.Sum256(data)
 	marker := verifiedMarker{
+		SchemaVersion:  verifiedMarkerVersion,
 		SnapshotSHA256: hex.EncodeToString(sum[:]),
 		VerifiedAt:     time.Now().UTC(),
 	}
@@ -212,6 +237,13 @@ func (s *Store) marshalForSave(snap Snapshot) ([]byte, error) {
 // fsynced and chmod 0600, then renamed over dst. A concurrent reader sees
 // only the old or the new file, never a half-written one.
 func (s *Store) atomicWrite(dst string, data []byte) error {
+	return s.atomicWriteBeforeRename(dst, data, nil)
+}
+
+// Prepare the complete replacement before changing provenance. If the final
+// rename fails after invalidation, leave the cache unverified: restoring a
+// marker could bless a concurrent replacement. This is not a two-file transaction.
+func (s *Store) atomicWriteBeforeRename(dst string, data []byte, beforeRename func() error) error {
 	tmp, err := os.CreateTemp(s.Dir, ".intel-*.tmp")
 	if err != nil {
 		return fmt.Errorf("intel store: tempfile: %w", err)
@@ -235,6 +267,12 @@ func (s *Store) atomicWrite(dst string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("intel store: chmod %s: %w", tmpName, err)
 	}
+	if beforeRename != nil {
+		if err := beforeRename(); err != nil {
+			_ = os.Remove(tmpName)
+			return err
+		}
+	}
 	if err := os.Rename(tmpName, dst); err != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("intel store: rename %s -> %s: %w", tmpName, dst, err)
@@ -248,14 +286,11 @@ func (s *Store) atomicWrite(dst string, data []byte) error {
 // as "no intel"), and a distinct error when a marker exists but does not
 // match the snapshot (tamper / partial write).
 func (s *Store) LoadVerified() (*Snapshot, error) {
-	data, err := os.ReadFile(s.snapshotPath())
+	data, err := s.readSnapshot(MaxSnapshotBytes)
 	if err != nil {
 		return nil, err // includes os.ErrNotExist
 	}
-	if int64(len(data)) > MaxSnapshotBytes {
-		return nil, fmt.Errorf("intel store: snapshot exceeds %d bytes (cap)", MaxSnapshotBytes)
-	}
-	markerData, err := os.ReadFile(s.verifiedMarkerPath())
+	markerData, err := safefile.ReadRegular(s.verifiedMarkerPath(), true, maxMarkerBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// Snapshot present but no provenance marker: treat as
@@ -267,6 +302,9 @@ func (s *Store) LoadVerified() (*Snapshot, error) {
 	var marker verifiedMarker
 	if err := json.Unmarshal(markerData, &marker); err != nil {
 		return nil, fmt.Errorf("intel store: decode verified marker: %w", err)
+	}
+	if marker.SchemaVersion != verifiedMarkerVersion {
+		return nil, fmt.Errorf("intel store: cached verification marker is unsupported; run aguara update without --insecure-intel to verify again")
 	}
 	sum := sha256.Sum256(data)
 	if marker.SnapshotSHA256 != hex.EncodeToString(sum[:]) {
